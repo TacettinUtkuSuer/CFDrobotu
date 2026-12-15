@@ -1,7 +1,8 @@
-"""CFD_ENGINE masaustu arayuzu (ince Streamlit sarmalayici).
+"""CFD_ENGINE masaustu arayuzu (ince Streamlit sarmalayici, koyu muhendislik temasi).
 
 Icinde CFD fizigi yoktur: tum isler `cfd_tool.py` alt sureci ile yapilir. Cikti diskteki run.log'a yazilir,
 ekranda yalnizca son 80 satiri tutan halka tampon (deque(maxlen=80)) gosterilir -> uzun analizlerde sekme donmaz.
+Tema: .streamlit/config.toml (renk + gomulu yazi tipleri) ve ui/theme.css; HTML parcalari ui/components.py.
 Baslatma:  streamlit run app.py   (Docker icinde otomatik; Windows'ta baslat.bat)
 """
 from __future__ import annotations
@@ -20,15 +21,26 @@ import streamlit as st
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from core import LOCK_FILE, RESULTS_CSV, RUNS_DIR, WORK_ROOT  # noqa: E402
+from ui import components as ui  # noqa: E402
 
 GEOM_DIR = ROOT / "geometries"
 UI_DIR = RUNS_DIR / "_ui"
 LOG_FILE = UI_DIR / "run.log"
 JOB_FILE = UI_DIR / "job.json"
 DIRS = ["+x", "-x", "+y", "-y", "+z", "-z"]
-SCALES = {"mm (0.001)": 0.001, "m (1.0)": 1.0, "inc (0.0254)": 0.0254}
+SCALES = {"mm": 0.001, "m": 1.0, "inç": 0.0254}
+FLOW_LBL = {"internal": "İç akış", "external": "Dış akış"}
+FLUID_LBL = {"air": "Hava", "water": "Su"}
+QUAL_LBL = {"fast": "Hızlı", "medium": "Orta", "fine": "İnce"}
+TURB_LBL = {"kOmegaSST": "k-ω SST", "kEpsilon": "k-ε", "laminar": "Laminer"}
+XF_LBL = {"auto": "Otomatik", "on": "Zorla", "off": "Kapalı"}
 
-st.set_page_config(page_title="CFD_ENGINE", page_icon="🌀", layout="wide")
+st.set_page_config(page_title="CFD_ENGINE", page_icon="🌀", layout="wide", initial_sidebar_state="expanded")
+st.markdown(ui.css(), unsafe_allow_html=True)
+
+
+def html(s: str) -> None:
+    st.markdown(s, unsafe_allow_html=True)
 
 
 # =============================================================================
@@ -55,7 +67,7 @@ def job_running(job: dict | None) -> bool:
 def start_job(args: list[str], label: str) -> None:
     import psutil
     if job_running(load_job()):
-        st.warning("Zaten calisan bir analiz var. Once bitmesini bekleyin veya durdurun.")
+        st.toast("Zaten çalışan bir analiz var. Önce bitmesini bekleyin veya durdurun.", icon=":material/hourglass_top:")
         return
     UI_DIR.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, "-u", str(ROOT / "cfd_tool.py"), *args]
@@ -73,7 +85,7 @@ def stop_job() -> str:
     """Alt surec grubunu durdurur; cfd_tool SIGTERM'de mpirun/snappy dahil cocuklarini temizler."""
     import psutil
     job = load_job()
-    msg = "Calisan analiz yok."
+    msg = "Çalışan analiz yok."
     if job_running(job):
         pid = int(job["pid"])
         try:
@@ -100,7 +112,7 @@ def stop_job() -> str:
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
     if killed:
-        msg += f" ({killed} sahipsiz surec temizlendi)"
+        msg += f" ({killed} sahipsiz süreç temizlendi)"
     with open(LOG_FILE, "a", encoding="utf-8") as fh:
         fh.write(f"\n[UI] {msg}\n")
     return msg
@@ -119,29 +131,21 @@ def tail_lines(path: Path, n: int = 80) -> list[str]:
     return list(ring)
 
 
-@st.fragment(run_every=1.0)
-def live_panel() -> None:
-    job = load_job()
-    running = job_running(job)
-    c1, c2 = st.columns([4, 1])
-    with c1:
-        if running:
-            el = time.time() - job["started"]
-            st.info(f"Calisiyor: **{job['label']}**  ·  {el:.0f} sn")
-        elif job:
-            st.caption(f"Son is: {job['label']}")
-    with c2:
-        if running and st.button("⏹ Analizi Durdur", type="primary", use_container_width=True, key="stop_live"):
-            st.toast(stop_job())
-    lines = tail_lines(LOG_FILE, 80)
-    st.code("\n".join(lines) if lines else "Henuz cikti yok.", language="text")
-    if job and not running and lines:
-        case = _last_case_from_log(lines)
-        if case and (RUNS_DIR / case / "report.html").exists():
-            st.success(f"Tamamlandi: runs/{case}/report.html")
-            if st.button("📄 Raporu goster", key=f"show_{case}_{job['started']}"):
-                st.session_state["show_report"] = case
-                st.rerun(scope="app")
+def lock_holder() -> dict | None:
+    try:
+        return json.loads(LOCK_FILE.read_text()) if LOCK_FILE.exists() else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _iters_from_args(args: list[str]) -> int | None:
+    for i, a in enumerate(args):
+        if a == "--iter" and i + 1 < len(args):
+            try:
+                return int(args[i + 1])
+            except ValueError:
+                return None
+    return None
 
 
 def _last_case_from_log(lines: list[str]) -> str | None:
@@ -152,16 +156,106 @@ def _last_case_from_log(lines: list[str]) -> str | None:
     return None
 
 
-def show_report(case: str, height: int = 1000) -> None:
-    p = RUNS_DIR / case / "report.html"
-    if p.exists():
-        st.components.v1.html(p.read_text(encoding="utf-8"), height=height, scrolling=True)
-    else:
-        st.warning(f"Rapor bulunamadi: {p}")
+# =============================================================================
+# canli panel
+# =============================================================================
+@st.fragment(run_every=1.0)
+def live_panel() -> None:
+    job = load_job()
+    running = job_running(job)
+    lines = tail_lines(LOG_FILE, 80)
+    with st.container(border=True, key="card_1"):
+        c1, c2 = st.columns([5, 1.2], vertical_alignment="center")
+        prog = ui.parse_progress(lines, _iters_from_args(job.get("args", [])) if job else None)
+        if running:
+            el = time.time() - job["started"]
+            badge = ui.pill(f"Çalışıyor · {el:.0f} sn", "run")
+        elif job and prog["state"] == "error":
+            badge = ui.pill("Hata ile bitti", "err")
+        elif job and prog["state"] in ("done", "preflight"):
+            badge = ui.pill("Tamamlandı", "ok")
+        elif job:
+            badge = ui.pill("Durdu", "idle")
+        else:
+            badge = ui.pill("Boşta", "idle")
+        title = job["label"] if job else "Henüz iş başlatılmadı"
+        c1.markdown(ui.card_head("Canlı çıktı", title, "terminal") + badge, unsafe_allow_html=True)
+        with c2:
+            if running and st.button("Durdur", icon=":material/stop_circle:", key="stop_live", use_container_width=True):
+                st.toast(stop_job())
+        if job and prog["state"] != "preflight":
+            html(ui.stepper(prog["stage"], finished=(not running and prog["state"] == "done")))
+            if running and prog["batch"]:
+                kind, k, n = prog["batch"]
+                html(ui.progress(k / max(n, 1), f"{'Optimizasyon' if kind == 'OPT' else 'Tarama'} vakası {k}/{n}",
+                                 f"%{100 * k / max(n, 1):.0f}"))
+            if running and prog["frac"] is not None:
+                html(ui.progress(prog["frac"], f"simpleFoam iterasyon {prog['iter']} / {prog['iters']}",
+                                 f"%{100 * prog['frac']:.0f}"))
+        st.markdown('<div class="terminal">', unsafe_allow_html=True)
+        st.code("\n".join(lines) if lines else "Henüz çıktı yok. Bir analiz başlatın.", language="text")
+        st.markdown("</div>", unsafe_allow_html=True)
+        if job and not running and lines:
+            case = _last_case_from_log(lines)
+            if case and (RUNS_DIR / case / "summary.json").exists():
+                if st.button(f"Sonuçları aç: {case}", icon=":material/insights:", type="primary",
+                             key=f"show_{case}_{job['started']}"):
+                    st.session_state["show_report"] = case
+                    st.rerun(scope="app")
 
 
 # =============================================================================
-# yardimci formlar
+# sonuc paneli (KPI + uyari + 3B + rapor)
+# =============================================================================
+def show_report(case: str, height: int = 1000) -> None:
+    p = RUNS_DIR / case / "report.html"
+    if p.exists():
+        st.components.v1.html(ui.dark_report(p.read_text(encoding="utf-8")), height=height, scrolling=True)
+    else:
+        html(ui.note(f"Rapor bulunamadı: runs/{case}/report.html", "err"))
+
+
+def case_kpis(case: str) -> None:
+    try:
+        s = json.loads((RUNS_DIR / case / "summary.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return
+    m, stt = s["metrics"], s["settings"]
+    conv = "yakınsadı" if m.get("converged") else "iterasyon sınırı"
+    if stt["flow"] == "external":
+        items = [("Cd", ui.num(m.get("cd")), "", "sürükleme katsayısı", "#1fa198"),
+                 ("Fd", ui.num(m.get("fd_n")), "N", "sürükleme kuvveti", "#8fa7bd"),
+                 ("Reynolds", ui.num(float(m.get("reynolds") or 0)), "", f"U = {ui.num(stt['velocity_ms'])} m/s", "#8c8f97")]
+    else:
+        items = [("ΔP toplam", ui.num(m.get("delta_p_total_pa")), "Pa", "ana metrik (enerji kaybı)", "#1fa198"),
+                 ("ΔP statik", ui.num(m.get("delta_p_static_pa")), "Pa", "", "#8fa7bd"),
+                 ("Debi", ui.num(m.get("flow_lpm")), "L/dk", f"kütle hatası %{ui.num(m.get('mass_err_pct'), 2)}", "#4cae7f")]
+    items += [("Hücre", ui.num(int(m.get("mesh_cells") or 0)), "", f"{QUAL_LBL.get(stt['quality'], stt['quality'])} kalite", "#d6a243"),
+              ("İterasyon", ui.num(int(m.get("iterations") or 0)), "", conv, "#b0a58f")]
+    html(ui.kpis(items))
+    outs = m.get("outlets") or []
+    if len(outs) > 1:
+        html(ui.kpis([(o["name"], f"%{o['share_pct']:.1f}", "", f"{ui.num(o['flow_lpm'])} L/dk · geri akış %{o['backflow_pct']:.1f}",
+                       "#8fa7bd") for o in outs]))
+    warns = s.get("warnings") or []
+    for w in warns:
+        html(ui.note(w, "warn"))
+    if not warns:
+        html(ui.note("OK: 5 sağlık denetiminin tamamı temiz (yakınsama, kütle, Mach, geri akış, y+).", "ok"))
+
+
+def case_dashboard(case: str, key: str) -> None:
+    html(ui.page_head(f"Sonuç · {case}", "Özet metrikler, sağlık denetimleri, etkileşimli 3B sahne ve tam rapor"))
+    case_kpis(case)
+    t3d, trep = st.tabs([":material/view_in_ar: 3B görünüm", ":material/description: Tam rapor"])
+    with t3d:
+        result_viewer(case, key)
+    with trep:
+        show_report(case)
+
+
+# =============================================================================
+# yardimci listeler
 # =============================================================================
 def list_geometries() -> list[str]:
     GEOM_DIR.mkdir(exist_ok=True)
@@ -183,49 +277,63 @@ def list_cases() -> list[str]:
                   key=lambda n: -(RUNS_DIR / n / "summary.json").stat().st_mtime)
 
 
+def _seg(label: str, options: dict, key: str, default: str, help: str | None = None) -> str:
+    v = st.segmented_control(label, list(options), format_func=options.get, default=default, key=key,
+                             selection_mode="single", help=help, width="stretch")
+    return v or default
+
+
+# =============================================================================
+# fizik formu (3 kart)
+# =============================================================================
 def physics_form(prefix: str, quality_default: str) -> list[str]:
-    c = st.columns(4)
-    vel = c[0].number_input("Hiz [m/s]", 0.01, 500.0, 2.0, 0.1, key=f"{prefix}_vel")
-    flow = c[1].selectbox("Akis tipi", ["internal", "external"], key=f"{prefix}_flow",
-                          help="internal: STEP akiskan hacmi | external: STEP kati cisim (ruzgar tuneli)")
-    fluid = c[2].selectbox("Akiskan", ["air", "water"], key=f"{prefix}_fluid")
-    qual = c[3].selectbox("Kalite", ["fast", "medium", "fine"], index=["fast", "medium", "fine"].index(quality_default),
-                          key=f"{prefix}_q")
-    c = st.columns(4)
-    turb = c[0].selectbox("Turbulans", ["kOmegaSST", "kEpsilon", "laminar"], key=f"{prefix}_turb")
-    iters = c[1].number_input("Iterasyon", 20, 5000, 500 if quality_default != "fast" else 300, 50, key=f"{prefix}_it")
-    scale_lbl = c[2].selectbox("CAD birimi", list(SCALES), key=f"{prefix}_sc")
-    if flow == "external":
-        fdir = c[3].selectbox("Akis yonu", DIRS, key=f"{prefix}_fd")
-        ind = outd = ""
-    else:
-        fdir = "+x"
-        ind = c[3].selectbox("Giris yonu", ["(otomatik)"] + DIRS, key=f"{prefix}_in")
-        c2 = st.columns([3, 2])
-        outd = c2[0].text_input("Cikis yon(ler)i (bos: otomatik; coklu: +y,-y)", "", key=f"{prefix}_out")
-        xf = c2[1].selectbox("Akiskan hacmi (cidarli parca)", ["auto", "on", "off"], key=f"{prefix}_xf",
-                             help="auto: delikli uc yuzeyli (ici bos) parcada ic hacmi otomatik cikarir | "
-                                  "on: zorla | off: STEP zaten akiskan hacmi")
+    c1, c2, c3 = st.columns(3, gap="medium")
+    with c1.container(border=True, key=f"card_{prefix}_2", height="stretch"):
+        html(ui.card_head("Akış ve akışkan", "Hız, akış tipi ve fizik modeli", "wind"))
+        flow = _seg("Akış tipi", FLOW_LBL, f"{prefix}_flow", "internal",
+                    "İç akış: STEP akışkan hacmi veya cidarlı parça · Dış akış: katı cisim (rüzgâr tüneli)")
+        a, b = st.columns(2)
+        vel = a.number_input("Hız [m/s]", 0.01, 500.0, 2.0, 0.1, key=f"{prefix}_vel")
+        fluid = b.selectbox("Akışkan", list(FLUID_LBL), format_func=FLUID_LBL.get, key=f"{prefix}_fluid")
+        turb = st.selectbox("Türbülans modeli", list(TURB_LBL), format_func=TURB_LBL.get, key=f"{prefix}_turb")
+    with c2.container(border=True, key=f"card_{prefix}_3", height="stretch"):
+        html(ui.card_head("Geometri ve yönler", "Birim, ağızlar ve akış yönü", "compass"))
+        a, b = st.columns(2)
+        scale_lbl = a.selectbox("CAD birimi", list(SCALES), key=f"{prefix}_sc")
+        if flow == "external":
+            fdir = b.selectbox("Akış yönü", DIRS, key=f"{prefix}_fd")
+            ind, outd, xf = "", "", "auto"
+            st.caption("Tünel otomatik kurulur: önde 3L, arkada 8L, yanlarda 3L.")
+        else:
+            fdir = "+x"
+            ind = b.selectbox("Giriş yönü", ["otomatik"] + DIRS, key=f"{prefix}_in")
+            outd = st.text_input("Çıkış yön(ler)i", "", key=f"{prefix}_out", placeholder="otomatik · örn. +y,-y")
+            xf = _seg("Akışkan hacmi (cidarlı parça)", XF_LBL, f"{prefix}_xf", "auto",
+                      "Otomatik: delikli düz uçlu (içi boş) parçada iç hacmi çıkarır · Zorla · Kapalı: STEP zaten akışkan hacmi")
+    with c3.container(border=True, key=f"card_{prefix}_4", height="stretch"):
+        html(ui.card_head("Ağ ve çözücü", "Kalite, iterasyon ve kaynaklar", "cpu"))
+        qual = _seg("Ağ kalitesi", QUAL_LBL, f"{prefix}_q", quality_default,
+                    "Hızlı: opt/tarama · Orta: tasarım kararı · İnce: son doğrulama (sınır tabakası)")
+        iters = st.number_input("İterasyon", 20, 5000, 500 if quality_default != "fast" else 300, 50, key=f"{prefix}_it")
+        with st.expander("Gelişmiş ayarlar", icon=":material/tune:"):
+            a, b = st.columns(2)
+            cores = a.text_input("Çekirdek", "auto", key=f"{prefix}_cores")
+            timeout = b.number_input("Timeout [sn] (0: otomatik)", 0, 36000, 0, 60, key=f"{prefix}_to")
+            rho = a.number_input("ρ [kg/m³] (0: varsayılan)", 0.0, 20000.0, 0.0, key=f"{prefix}_rho")
+            nu = b.number_input("ν [m²/s] (0: varsayılan)", 0.0, 1.0, 0.0, format="%.3e", key=f"{prefix}_nu")
+            force = st.toggle("Önbelleği yok say (--force)", key=f"{prefix}_force")
+            fscale = st.toggle("Birim sigortasını atla (--force-scale)", key=f"{prefix}_fs")
     args = ["--vel", f"{vel:g}", "--flow", flow, "--fluid", fluid, "--quality", qual, "--turb", turb,
             "--iter", str(int(iters)), "--scale", f"{SCALES[scale_lbl]:g}"]
     if flow == "external":
         args.append(f"--flow-dir={fdir}")
     else:
-        if ind and ind != "(otomatik)":
+        if ind and ind != "otomatik":
             args.append(f"--inlet-dir={ind}")
         if outd.strip():
             args.append(f"--outlet-dir={outd.strip()}")
         if xf != "auto":
             args += ["--extract-fluid", xf]
-    with st.expander("Gelismis ayarlar"):
-        c = st.columns(4)
-        cores = c[0].text_input("Cekirdek", "auto", key=f"{prefix}_cores")
-        timeout = c[1].number_input("Cozucu timeout [sn] (0: otomatik)", 0, 36000, 0, 60, key=f"{prefix}_to")
-        rho = c[2].number_input("rho [kg/m3] (0: varsayilan)", 0.0, 20000.0, 0.0, key=f"{prefix}_rho")
-        nu = c[3].number_input("nu [m2/s] (0: varsayilan)", 0.0, 1.0, 0.0, format="%.3e", key=f"{prefix}_nu")
-        c = st.columns(3)
-        force = c[0].checkbox("Onbellegi yok say (--force)", key=f"{prefix}_force")
-        fscale = c[1].checkbox("Birim sigortasini atla (--force-scale)", key=f"{prefix}_fs")
     args += ["--cores", cores or "auto"]
     if timeout:
         args += ["--timeout", str(int(timeout))]
@@ -241,72 +349,94 @@ def physics_form(prefix: str, quality_default: str) -> list[str]:
 
 
 # =============================================================================
-# sayfa
+# kenar cubugu ve ust bar
 # =============================================================================
+def status_now() -> tuple[str, str]:
+    job = load_job()
+    if job_running(job):
+        return f"Çalışıyor · {job['label']}", "run"
+    h = lock_holder()
+    if h:
+        return f"Terminalde: {h.get('case', '?')}", "warn"
+    return "Motor hazır", "ok"
+
+
+def topbar() -> None:
+    txt, tone = status_now()
+    n_cases = len(list_cases())
+    html(ui.topbar(ui.pill(txt, tone), [("OpenFOAM", "v2406"), ("Çözücü", "CPU"), ("Vaka", str(n_cases))]))
+
+
 def sidebar() -> None:
     with st.sidebar:
-        st.markdown("## 🌀 CFD_ENGINE")
-        st.caption("Yerel sanal ruzgar tuneli · OpenFOAM v2406 · CPU")
+        html(f'<div class="cfd-brand" style="margin:.2rem 0 1rem"><div class="logo">{ui.LOGO_SVG}</div><div>'
+             '<div class="name">CFD_ENGINE</div><div class="sub">yerel · çevrimdışı · GPU gerekmez</div></div></div>')
         job = load_job()
-        holder = None
-        try:
-            holder = json.loads(LOCK_FILE.read_text()) if LOCK_FILE.exists() else None
-        except Exception:  # noqa: BLE001
-            holder = None
+        txt, tone = status_now()
+        rows = []
         if job_running(job):
-            st.success(f"Aktif: {job['label']}")
-            if st.button("⏹ Analizi Durdur", use_container_width=True, key="stop_side"):
+            rows.append(("Süre", f"{time.time() - job['started']:.0f} sn"))
+        rows.append(("Arşivdeki vaka", str(len(list_cases()))))
+        rows.append(("Geometri", str(len(list_geometries()))))
+        html('<div class="side-title">Durum</div>' + ui.side_card(rows, f'<div style="margin-bottom:.5rem">{ui.pill(txt, tone)}</div>'))
+        if job_running(job):
+            st.write("")
+            if st.button("Analizi durdur", icon=":material/stop_circle:", use_container_width=True, key="stop_side"):
                 st.toast(stop_job())
-        elif holder:
-            st.warning(f"Terminalden calisan analiz: {holder.get('case', '?')}")
-        else:
-            st.info("Bosta")
-        st.divider()
-        if st.button("🧹 Gecici Dosyalari Temizle", use_container_width=True):
+        html('<div class="side-title">Bakım</div>')
+        if st.button("Geçici dosyaları temizle", icon=":material/cleaning_services:", use_container_width=True):
             r = subprocess.run([sys.executable, str(ROOT / "cfd_tool.py"), "clean", "--temp-only"], cwd=ROOT,
                                capture_output=True, text=True, timeout=120)
             st.toast((r.stdout or r.stderr).strip().splitlines()[-1] if (r.stdout or r.stderr) else "Temizlendi")
-        days = st.number_input("Eski agir klasorler (gun)", 1, 365, 7)
-        if st.button("🗑 Eski agi sil (raporlar korunur)", use_container_width=True):
+        days = st.number_input("Ağır klasör yaşı [gün]", 1, 365, 7)
+        if st.button("Eski ağları sil", icon=":material/delete_sweep:", use_container_width=True,
+                     help="report.html ve summary.json korunur"):
             r = subprocess.run([sys.executable, str(ROOT / "cfd_tool.py"), "clean", "--days", str(days)], cwd=ROOT,
                                capture_output=True, text=True, timeout=300)
             st.toast(r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "Tamam")
-        st.divider()
-        st.caption("Terminal: `cfd.bat run <dosya> --vel 2`  ·  Rehber: USAGE.md")
+        html('<div class="side-foot"><div>Terminal</div><code>cfd.bat run &lt;dosya&gt; --vel 2</code>'
+             '<div style="margin-top:.5rem">Belgeler</div><code>USAGE.md</code> <code>ROUTER.md</code></div>')
 
 
+# =============================================================================
+# 1. analiz
+# =============================================================================
 def tab_run() -> None:
-    st.subheader("Tekli analiz")
-    c1, c2 = st.columns([3, 2])
-    with c2:
-        up = st.file_uploader("veya STEP/STL yukle", type=["step", "stp", "stl"])
-        if up is not None and st.session_state.get("uploaded_id") != up.file_id:
-            dst = GEOM_DIR / Path(up.name).name
-            GEOM_DIR.mkdir(exist_ok=True)
-            dst.write_bytes(up.getbuffer())
-            st.session_state["uploaded_id"] = up.file_id
-            st.session_state["run_src"] = str(dst.relative_to(ROOT))
-            st.session_state["auto_preview"] = True
-    with c1:
-        geoms = list_geometries()
-        if st.session_state.get("run_src") not in geoms:
-            st.session_state.pop("run_src", None)
-        src = st.selectbox("Geometri (geometries/)", geoms, index=0 if geoms else None, key="run_src",
-                           help="STEP: akiskan hacmi, cidarli parca (ic hacim otomatik cikarilir) veya dis akis "
-                                "cismi. Klasor: inlet.stl, outlet*.stl, wall.stl")
+    html(ui.page_head("Tekli analiz", "Geometriyi seçin veya yükleyin, 3B önizleyin, ardından analizi başlatın"))
+    with st.container(border=True, key="card_5"):
+        html(ui.card_head("Geometri", "STEP: akışkan hacmi, cidarlı parça veya dış akış cismi · klasör: inlet/outlet/wall STL", "cube"))
+        c1, c2 = st.columns([3, 2], gap="medium", vertical_alignment="bottom")
+        with c2:
+            up = st.file_uploader("Dosya yükle", type=["step", "stp", "stl"], label_visibility="collapsed")
+            if up is not None and st.session_state.get("uploaded_id") != up.file_id:
+                GEOM_DIR.mkdir(exist_ok=True)
+                dst = GEOM_DIR / Path(up.name).name
+                dst.write_bytes(up.getbuffer())
+                st.session_state["uploaded_id"] = up.file_id
+                st.session_state["run_src"] = str(dst.relative_to(ROOT))
+                st.session_state["auto_preview"] = True
+        with c1:
+            geoms = list_geometries()
+            if st.session_state.get("run_src") not in geoms:
+                st.session_state.pop("run_src", None)
+            src = st.selectbox("Geometri dosyası (geometries/)", geoms, index=0 if geoms else None, key="run_src",
+                               format_func=lambda s: s.replace("geometries/", ""))
     args = physics_form("run", "medium")
-    name = st.text_input("Vaka adi (bos: dosya adi)", "", key="run_name")
-    c = st.columns(3)
-    if not src:
-        st.info("geometries/ klasorune bir .step dosyasi koyun veya yukleyin.")
-        return
-    base = ["run", src, *args] + (["--name", name] if name.strip() else [])
-    if c[0].button("🧊 3B Onizleme", use_container_width=True) or st.session_state.pop("auto_preview", False):
-        run_preview(src, args)
-    if c[1].button("🔎 On kontrol (dry-run)", use_container_width=True):
-        start_job(base + ["--dry-run"], f"on kontrol: {Path(src).name}")
-    if c[2].button("▶ Analizi Baslat", type="primary", use_container_width=True):
-        start_job(base, f"analiz: {name or Path(src).stem}")
+    with st.container(border=True, key="card_6"):
+        c = st.columns([2.2, 1, 1, 1.2], gap="small", vertical_alignment="bottom")
+        name = c[0].text_input("Vaka adı", "", key="run_name", placeholder="boş: dosya adı")
+        if not src:
+            html(ui.note("geometries/ klasörüne bir .step dosyası koyun veya yukarıdan yükleyin.", "info"))
+            return
+        base = ["run", src, *args] + (["--name", name] if name.strip() else [])
+        if c[1].button("3B önizleme", icon=":material/view_in_ar:", use_container_width=True) \
+                or st.session_state.pop("auto_preview", False):
+            run_preview(src, args)
+        if c[2].button("Ön kontrol", icon=":material/fact_check:", use_container_width=True,
+                       help="~2 sn: kapalı katı, birim, ağızlar, locationInMesh"):
+            start_job(base + ["--dry-run"], f"ön kontrol · {Path(src).name}")
+        if c[3].button("Analizi başlat", icon=":material/play_arrow:", type="primary", use_container_width=True):
+            start_job(base, f"analiz · {name or Path(src).stem}")
     pv = st.session_state.get("preview")
     if pv and pv["src"] == src:
         render_preview(pv)
@@ -318,95 +448,48 @@ def run_preview(src: str, args: list[str]) -> None:
     npz = UI_DIR / "preview.npz"
     npz.unlink(missing_ok=True)
     cmd = [sys.executable, str(ROOT / "cfd_tool.py"), "run", src, *args, "--preview-out", str(npz)]
-    with st.spinner("Geometri hazirlaniyor (izole CAD alt sureci)..."):
+    with st.spinner("Geometri hazırlanıyor (izole CAD alt süreci)…"):
         try:
             r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=240)
             log, ok = (r.stdout + r.stderr).strip(), r.returncode == 0 and npz.exists()
         except subprocess.TimeoutExpired:
-            log, ok = "Onizleme 240 sn icinde bitmedi (cok buyuk geometri?).", False
+            log, ok = "Önizleme 240 sn içinde bitmedi (çok büyük geometri?).", False
     st.session_state["preview"] = {"src": src, "npz": str(npz), "log": log, "ok": ok, "t": time.time(),
                                    "args": " ".join(args)}
 
 
 def render_preview(pv: dict) -> None:
     from core import view3d as V
-    st.markdown("##### 🧊 Geometri onizleme")
-    if not pv["ok"]:
-        st.error("On kontrol basarisiz; ayrinti asagida. Ayarlari degistirip tekrar onizleyin.")
-        st.code(pv["log"][-3000:], language="text")
-        return
-    try:
-        data = V.load_preview(pv["npz"])
-    except Exception as e:  # noqa: BLE001
-        st.error(f"Onizleme verisi okunamadi: {e}")
-        return
-    meta = data["meta"]
-    facts = V.preview_facts(meta)
-    cols = st.columns(len(facts))
-    for col, (k, v) in zip(cols, facts.items()):
-        col.markdown(f"<div style='font-size:12px;color:#59636e'>{k}</div><div style='font-weight:600'>{v}</div>",
-                     unsafe_allow_html=True)
-    ghost = "ghost_v" in data and st.checkbox("Orijinal parcayi (cidar) yari saydam goster", True, key="pv_ghost")
-    st.plotly_chart(V.preview_figure(data, show_ghost=ghost), config={"displaylogo": False}, key="pv_chart")
-    rows = V.preview_table(meta)
-    if rows:
-        st.dataframe(rows, hide_index=True, use_container_width=True)
-    for w in meta.get("notes", []):
-        st.info(w)
-    for w in meta.get("warnings", []):
-        st.warning(w)
-    with st.expander("On kontrol cikti (seffaflik kutusu)"):
-        st.code(pv["log"][-4000:], language="text")
-        st.caption(f"Ayarlar: {pv['args']}")
+    with st.container(border=True, key="card_7"):
+        html(ui.card_head("Geometri önizleme", Path(pv["src"]).name + " · yamalar, ağızlar ve akış yönü", "layers"))
+        if not pv["ok"]:
+            html(ui.note("HATA: Ön kontrol başarısız; ayrıntı aşağıda. Ayarları değiştirip tekrar önizleyin.", "err"))
+            st.code(pv["log"][-3000:], language="text")
+            return
+        try:
+            data = V.load_preview(pv["npz"])
+        except Exception as e:  # noqa: BLE001
+            html(ui.note(f"Önizleme verisi okunamadı: {e}", "err"))
+            return
+        meta = data["meta"]
+        html(ui.kpis([(k, v, "", "", "#383c44") for k, v in V.preview_facts(meta).items()], compact=True))
+        for w in meta.get("notes", []):
+            html(ui.note(w, "info"))
+        for w in meta.get("warnings", []):
+            html(ui.note(w, "warn"))
+        ghost = "ghost_v" in data and st.toggle("Orijinal parçayı (cidar) yarı saydam göster", True, key="pv_ghost")
+        st.plotly_chart(V.preview_figure(data, show_ghost=ghost), config={"displaylogo": False}, key="pv_chart")
+        rows = V.preview_table(meta)
+        if rows:
+            st.dataframe(rows, hide_index=True, use_container_width=True)
+        with st.expander("Ön kontrol çıktısı (şeffaflık kutusu)", icon=":material/terminal:"):
+            st.code(pv["log"][-4000:], language="text")
+            st.caption(f"Ayarlar: {pv['args']}")
 
 
-def tab_opt() -> None:
-    st.subheader("Optimizasyon & tarama")
-    scripts = list_scripts()
-    if not scripts:
-        st.info("geometries/ icine build_geometry(*params) iceren bir .py betigi koyun (docs/01_CAD_BUILDER.md).")
-        return
-    script = st.selectbox("Parametrik betik", scripts)
-    mode = st.radio("Mod", ["opt (hibrit optimizasyon)", "sweep (parametre taramasi)"], horizontal=True)
-    if mode.startswith("opt"):
-        c = st.columns(4)
-        pmin = c[0].text_input("--min (a1 veya a1,a2)", "15,16")
-        pmax = c[1].text_input("--max (u1 veya u1,u2)", "60,24")
-        evals = c[2].number_input("Degerlendirme butcesi", 1, 200, 12)
-        step = c[3].text_input("Kuantizasyon adimi", "auto")
-        extra = [f"--min={pmin}", f"--max={pmax}", "--evals", str(int(evals)), "--step", step]
-    else:
-        vals = st.text_input('Degerler ("v1,v2,v3" veya "10,5;20,10")', "15,20;30,20;60,20")
-        extra = [f"--values={vals}"]
-    args = physics_form("opt", "fast")
-    c = st.columns(2)
-    name = c[0].text_input("Seri adi (bos: betik adi)", "", key="opt_name")
-    keep = c[1].checkbox("Ag ve zaman klasorlerini sakla (--keep-mesh)")
-    if st.button("▶ Baslat", type="primary"):
-        cmd = ["opt" if mode.startswith("opt") else "sweep", "--script", script, *extra, *args]
-        if name.strip():
-            cmd += ["--name", name.strip()]
-        if keep:
-            cmd.append("--keep-mesh")
-        start_job(cmd, f"{cmd[0]}: {Path(script).stem}")
-
-
-def tab_compare() -> None:
-    st.subheader("Tasarim kiyaslama")
-    cases = list_cases()
-    sel = st.multiselect("Vakalar (summary.json olanlar)", cases, max_selections=8)
-    if st.button("⚖ Kiyasla", disabled=len(sel) < 2):
-        r = subprocess.run([sys.executable, str(ROOT / "cfd_tool.py"), "compare", *sel], cwd=ROOT,
-                           capture_output=True, text=True, timeout=120)
-        if r.returncode == 0:
-            st.session_state["cmp_ready"] = True
-        else:
-            st.error(r.stdout + r.stderr)
-    out = RUNS_DIR / "comparison_report.html"
-    if st.session_state.get("cmp_ready") and out.exists():
-        st.components.v1.html(out.read_text(encoding="utf-8"), height=1100, scrolling=True)
-
-
+# =============================================================================
+# 2. 3B sonuc
+# =============================================================================
 def list_view3d_cases() -> list[str]:
     return [c for c in list_cases() if (RUNS_DIR / c / "view3d.npz").exists()]
 
@@ -416,83 +499,157 @@ def result_viewer(case: str, key: str) -> None:
     from core import view3d as V
     npz = RUNS_DIR / case / "view3d.npz"
     if not npz.exists():
-        st.info("Bu vakada 3B sonuc verisi yok (eski surum). Yeniden cozmek icin --force ile calistirin.")
+        html(ui.note("Bu vakada 3B sonuç verisi yok (eski sürüm). Yeniden çözmek için --force ile çalıştırın.", "info"))
         return
     try:
         data = V.load_result(npz)
     except Exception as e:  # noqa: BLE001
-        st.error(f"3B veri okunamadi: {e}")
+        html(ui.note(f"3B veri okunamadı: {e}", "err"))
         return
     av = V.available_layers(data)
-    c = st.columns([1, 3, 1, 1])
-    field = c[0].radio("Renk alani", list(V.FIELDS), format_func=lambda f: V.FIELDS[f][0], key=f"{key}_fld")
+    c = st.columns([1.3, 3, 1, 1], gap="medium", vertical_alignment="bottom")
+    with c[0]:
+        field = _seg("Renk alanı", {k: v[0] for k, v in V.FIELDS.items()}, f"{key}_fld", "U")
     layers = c[1].multiselect("Katmanlar", av, default=V.default_layers(data), format_func=V.LAYER_LABELS.get,
                               key=f"{key}_lay")
-    op = c[2].slider("Duvar saydamligi", 0.05, 1.0, 0.25, 0.05, key=f"{key}_op")
-    clip = c[3].slider("Renk kirpma %", 0.0, 10.0, 1.0, 0.5, key=f"{key}_clip",
-                       help="Uc degerleri (tekil noktalar) renk olceginden atar")
+    op = c[2].slider("Duvar saydamlığı", 0.05, 1.0, 0.25, 0.05, key=f"{key}_op")
+    clip = c[3].slider("Renk kırpma %", 0.0, 10.0, 1.0, 0.5, key=f"{key}_clip",
+                       help="Uç değerleri (tekil noktalar) renk ölçeğinden atar")
     fig = V.result_figure(data, field=field, layers=layers, wall_opacity=op, clip_pct=clip)
     st.plotly_chart(fig, config={"displaylogo": False}, key=f"{key}_chart")
-    st.caption("Fare: sol tus dondur · tekerlek yakinlastir · sag tus kaydir · lejanttan katman ac/kapat. "
-               "Duvar katmani p seciliyken duvar basinc dagilimini gosterir.")
-    c = st.columns([1, 2])
-    if c[0].button("📦 Paylasilabilir HTML hazirla", key=f"{key}_mk",
-                   help="plotly.js gomulu tek dosya (~5 MB); internet olmadan her tarayicida acilir"):
+    c = st.columns([3, 1.4, 1], vertical_alignment="center")
+    c[0].caption("Sol tuş: döndür · tekerlek: yakınlaştır · sağ tuş: kaydır · lejant: katman aç/kapat. "
+                 "p seçiliyken duvar katmanı basınç dağılımını gösterir.")
+    if c[1].button("Paylaşılabilir HTML hazırla", icon=":material/ios_share:", key=f"{key}_mk", use_container_width=True,
+                   help="plotly.js gömülü tek dosya (~5 MB); internet olmadan her tarayıcıda açılır"):
         out = RUNS_DIR / case / f"view3d_{field}.html"
         out.write_text(V.figure_html(fig, f"{case}_3B"), encoding="utf-8")
         st.session_state[f"{key}_html"] = str(out)
     ready = st.session_state.get(f"{key}_html")
     if ready and Path(ready).exists() and Path(ready).parent.name == case:
-        c[1].download_button("⬇ HTML indir", Path(ready).read_bytes(), file_name=f"{case}_{Path(ready).name}",
-                             mime="text/html", key=f"{key}_dl")
-        c[1].caption(f"Diskte: runs/{case}/{Path(ready).name}")
+        c[2].download_button("HTML indir", Path(ready).read_bytes(), file_name=f"{case}_{Path(ready).name}",
+                             mime="text/html", key=f"{key}_dl", icon=":material/download:", use_container_width=True)
 
 
 def tab_3d() -> None:
-    st.subheader("3B sonuc goruntuleyici")
+    html(ui.page_head("3B sonuç görüntüleyici", "Duvar basıncı, merkez kesitler ve hıza göre renkli akım çizgileri"))
     cases = list_view3d_cases()
     if not cases:
-        st.info("Henuz 3B veri iceren vaka yok. Bir analiz tamamlandiginda burada gorunur.")
+        html(ui.note("Henüz 3B veri içeren vaka yok. Bir analiz tamamlandığında burada görünür.", "info"))
         return
-    pick = st.selectbox("Vaka", cases, key="v3d_case")
-    result_viewer(pick, "v3d")
+    with st.container(border=True, key="card_8"):
+        pick = st.selectbox("Vaka", cases, key="v3d_case")
+        case_kpis(pick)
+        result_viewer(pick, "v3d")
 
 
+# =============================================================================
+# 3. optimizasyon / tarama
+# =============================================================================
+def tab_opt() -> None:
+    html(ui.page_head("Optimizasyon ve tarama", "Parametrik build123d betiği ile hibrit optimizasyon (LHS + Powell) veya parametre taraması"))
+    scripts = list_scripts()
+    if not scripts:
+        html(ui.note("geometries/ içine build_geometry(*params) içeren bir .py betiği koyun (docs/01_CAD_BUILDER.md).", "info"))
+        return
+    with st.container(border=True, key="card_9"):
+        html(ui.card_head("Tasarım uzayı", "Betik, mod ve parametre sınırları", "sliders"))
+        c = st.columns([2, 1.4], vertical_alignment="bottom")
+        script = c[0].selectbox("Parametrik betik", scripts, format_func=lambda s: s.replace("geometries/", ""))
+        with c[1]:
+            mode = _seg("Mod", {"opt": "Optimizasyon", "sweep": "Tarama"}, "opt_mode", "opt")
+        if mode == "opt":
+            c = st.columns(4)
+            pmin = c[0].text_input("Alt sınır (a1,a2)", "15,16")
+            pmax = c[1].text_input("Üst sınır (u1,u2)", "60,24")
+            evals = c[2].number_input("CFD bütçesi", 1, 200, 12)
+            step = c[3].text_input("Kuantizasyon adımı", "auto")
+            extra = [f"--min={pmin}", f"--max={pmax}", "--evals", str(int(evals)), "--step", step]
+        else:
+            vals = st.text_input('Değerler ("v1,v2,v3" veya "10,5;20,10")', "15,20;30,20;60,20")
+            extra = [f"--values={vals}"]
+    args = physics_form("opt", "fast")
+    with st.container(border=True, key="card_10"):
+        c = st.columns([2.2, 1.4, 1.2], vertical_alignment="bottom")
+        name = c[0].text_input("Seri adı", "", key="opt_name", placeholder="boş: betik adı")
+        keep = c[1].toggle("Ağ ve zaman klasörlerini sakla", help="--keep-mesh")
+        if c[2].button("Başlat", icon=":material/rocket_launch:", type="primary", use_container_width=True):
+            cmd = [mode, "--script", script, *extra, *args]
+            if name.strip():
+                cmd += ["--name", name.strip()]
+            if keep:
+                cmd.append("--keep-mesh")
+            start_job(cmd, f"{'optimizasyon' if mode == 'opt' else 'tarama'} · {Path(script).stem}")
+
+
+# =============================================================================
+# 4. kiyaslama
+# =============================================================================
+def tab_compare() -> None:
+    html(ui.page_head("Tasarım kıyaslama", "İki veya daha fazla vakayı yan yana: metrikler ve kesit görselleri"))
+    cases = list_cases()
+    with st.container(border=True, key="card_11"):
+        c = st.columns([4, 1], vertical_alignment="bottom")
+        sel = c[0].multiselect("Vakalar", cases, max_selections=8, placeholder="vaka seçin (en az 2)")
+        if c[1].button("Kıyasla", icon=":material/compare_arrows:", type="primary", disabled=len(sel) < 2,
+                       use_container_width=True):
+            r = subprocess.run([sys.executable, str(ROOT / "cfd_tool.py"), "compare", *sel], cwd=ROOT,
+                               capture_output=True, text=True, timeout=120)
+            if r.returncode == 0:
+                st.session_state["cmp_ready"] = True
+            else:
+                st.code(r.stdout + r.stderr, language="text")
+    out = RUNS_DIR / "comparison_report.html"
+    if st.session_state.get("cmp_ready") and out.exists():
+        st.components.v1.html(ui.dark_report(out.read_text(encoding="utf-8")), height=1100, scrolling=True)
+
+
+# =============================================================================
+# 5. arsiv
+# =============================================================================
 def tab_history() -> None:
-    st.subheader("Arsiv")
+    html(ui.page_head("Arşiv", "results.csv: tüm koşumların kalıcı kaydı"))
     if not RESULTS_CSV.exists():
-        st.info("Henuz kayit yok.")
+        html(ui.note("Henüz kayıt yok.", "info"))
         return
     import pandas as pd
     try:
         df = pd.read_csv(RESULTS_CSV)
     except Exception as e:  # noqa: BLE001
-        st.error(f"results.csv okunamadi: {e}")
+        html(ui.note(f"results.csv okunamadı: {e}", "err"))
         return
-    c = st.columns(3)
-    status = c[0].multiselect("Durum", sorted(df["status"].dropna().unique()), default=None)
-    flow = c[1].multiselect("Akis", sorted(df["flow_type"].dropna().unique()), default=None)
-    text = c[2].text_input("Vaka adi icerir", "")
-    if status:
-        df = df[df["status"].isin(status)]
-    if flow:
-        df = df[df["flow_type"].isin(flow)]
-    if text:
-        df = df[df["case_name"].astype(str).str.contains(text, case=False)]
-    st.dataframe(df.iloc[::-1], use_container_width=True, height=360, hide_index=True)
-    cases = [c for c in df["case_name"].astype(str).unique()[::-1] if (RUNS_DIR / c / "report.html").exists()]
-    pick = st.selectbox("Rapor goster", ["-"] + cases)
-    if pick != "-":
-        if (RUNS_DIR / pick / "view3d.npz").exists() and st.toggle("3B sonucu da goster", key="hist_3d"):
-            result_viewer(pick, "hist")
-        show_report(pick)
+    ok = int((df["status"] == "OK").sum()) if "status" in df else 0
+    html(ui.kpis([("Toplam koşum", ui.num(len(df)), "", "", "#1fa198"),
+                  ("Başarılı", ui.num(ok), "", "", "#4cae7f"),
+                  ("Başarısız", ui.num(len(df) - ok), "", "", "#dc6a5f"),
+                  ("Vaka", ui.num(df["case_name"].nunique() if "case_name" in df else 0), "", "", "#8c8f97")]))
+    with st.container(border=True, key="card_12"):
+        c = st.columns(3)
+        status = c[0].multiselect("Durum", sorted(df["status"].dropna().unique()), placeholder="tümü")
+        flow = c[1].multiselect("Akış", sorted(df["flow_type"].dropna().unique()), placeholder="tümü")
+        text = c[2].text_input("Vaka adı içerir", "", placeholder="ara…")
+        if status:
+            df = df[df["status"].isin(status)]
+        if flow:
+            df = df[df["flow_type"].isin(flow)]
+        if text:
+            df = df[df["case_name"].astype(str).str.contains(text, case=False)]
+        st.dataframe(df.iloc[::-1], use_container_width=True, height=360, hide_index=True,
+                     column_config={"status": st.column_config.TextColumn("durum", width="small"),
+                                    "case_name": st.column_config.TextColumn("vaka", width="medium")})
+    cases = [c for c in df["case_name"].astype(str).unique()[::-1] if (RUNS_DIR / c / "summary.json").exists()]
+    pick = st.selectbox("Vaka sonucunu aç", ["—"] + cases, key="hist_pick")
+    if pick != "—":
+        case_dashboard(pick, "hist")
 
 
+# =============================================================================
 def main() -> None:
     sidebar()
-    st.title("CFD_ENGINE")
-    tabs = st.tabs(["1. Analiz (Run)", "2. 3B Sonuc", "3. Optimizasyon & Tarama (Opt / Sweep)",
-                    "4. Kiyaslama (Compare)", "5. Arsiv (History)"])
+    topbar()
+    tabs = st.tabs([":material/play_circle: Analiz", ":material/view_in_ar: 3B Sonuç",
+                    ":material/model_training: Optimizasyon & Tarama", ":material/compare_arrows: Kıyaslama",
+                    ":material/history: Arşiv"])
     with tabs[0]:
         tab_run()
     with tabs[1]:
@@ -503,15 +660,12 @@ def main() -> None:
         tab_compare()
     with tabs[4]:
         tab_history()
-    st.divider()
-    st.markdown("#### Canli cikti (son 80 satir)")
+    st.write("")
     live_panel()
     if st.session_state.get("show_report"):
-        case = st.session_state["show_report"]
-        if (RUNS_DIR / case / "view3d.npz").exists():
-            st.markdown(f"#### 🧊 3B sonuc: {case}")
-            result_viewer(case, "last")
-        show_report(case)
+        st.write("")
+        with st.container(border=True, key="card_13"):
+            case_dashboard(st.session_state["show_report"], "last")
 
 
 main()

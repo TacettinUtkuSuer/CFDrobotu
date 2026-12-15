@@ -59,14 +59,17 @@ OpenFOAM metre ile çalışır. Varsayılan `--scale 0.001`, yani CAD'in **mm** 
 
 ## 2. Masaüstü arayüzü (`baslat.bat`)
 
-1. `baslat.bat`'a çift tıklayın. Motor başlar ve sekmesiz bir uygulama penceresi açılır.
+1. `baslat.bat`'a çift tıklayın. Motor başlar ve sekmesiz bir uygulama penceresi açılır (koyu tema; yazı tipleri
+   gömülüdür, internet gerekmez). Üst çubukta motor durumu, kenar çubuğunda durum kartı ve bakım işlemleri bulunur.
 2. **1. Analiz (Run):** `geometries/` içinden dosya seçin veya STEP yükleyin; hız, akış tipi ve kaliteyi seçin.
    - **🧊 3B Önizleme** modeli döndürülebilir 3B olarak gösterir: giriş yeşil, çıkışlar kırmızı/turuncu, duvar yarı saydam,
      akış yönü oklarla; cidarlı parçada orijinal gövde de soluk gösterilir. Üstte boyut, hacim, Dh/Aref; altta
      ağız tablosu (Dh, alan, merkez, normal). Dosya yükleyince önizleme kendiliğinden açılır. Çalışan analizi beklemez.
    - **On kontrol (dry-run)** yaklaşık 2 saniye sürer ve hataları ağ kurmadan bulur.
-   - **Analizi Baslat** ile koşum başlar. Alttaki **Canlı çıktı** panelinde son 80 satır akar; tarayıcı donmaz.
-   - **Analizi Durdur** ile çalışan analiz, `mpirun`/`snappyHexMesh` dahil tüm alt süreçleriyle anında kesilir.
+   - **Analizi başlat** ile koşum başlar. Alttaki **Canlı çıktı** panelinde aşama göstergesi (Geometri → Ağ → Çözüm →
+     Rapor), simpleFoam iterasyon ilerleme çubuğu ve son 80 satır akar; tarayıcı donmaz. Bitince **Sonuçları aç**
+     özet metrik kartlarını, sağlık denetimlerini, 3B sahneyi ve tam raporu gösterir.
+   - **Durdur** ile çalışan analiz, `mpirun`/`snappyHexMesh` dahil tüm alt süreçleriyle anında kesilir.
 3. **2. 3B Sonuç:** Biten her vakanın etkileşimli 3B sahnesi: renk alanı |U| veya p; katmanlar duvar/cisim yüzeyi
    (p seçiliyken duvar basınç dağılımı), X/Y/Z merkez kesitleri ve hıza göre renkli akım çizgileri; duvar saydamlığı ve
    renk kırpma sürgüleri. **Paylaşılabilir HTML hazırla** ile internetsiz her tarayıcıda açılan tek dosya üretilir.
