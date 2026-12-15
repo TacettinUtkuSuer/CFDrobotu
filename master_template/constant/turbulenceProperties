@@ -1,0 +1,24 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| CFD_ENGINE master_template - OpenFOAM ESI v2406                            |
+| setup_tool.py uretir; yer tutucu alanlari core/cfd.py doldurur           |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    location    "constant";
+    object      turbulenceProperties;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+simulationType  {{SIMULATION_TYPE}};
+
+RAS
+{
+    RASModel        {{RAS_MODEL}};
+    turbulence      on;
+    printCoeffs     off;
+}
+
+// ************************************************************************* //

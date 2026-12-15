@@ -1,0 +1,65 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| CFD_ENGINE master_template - OpenFOAM ESI v2406                            |
+| setup_tool.py uretir; yer tutucu alanlari core/cfd.py doldurur           |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    location    "system";
+    object      controlDict;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+application     simpleFoam;
+
+startFrom       latestTime;
+startTime       0;
+stopAt          endTime;
+endTime         {{END_TIME}};
+deltaT          1;
+
+writeControl    timeStep;
+writeInterval   {{WRITE_INTERVAL}};
+purgeWrite      2;              // disk tasarrufu: en fazla 2 zaman klasoru
+
+writeFormat     binary;
+writePrecision  8;
+writeCompression off;
+timeFormat      general;
+timePrecision   6;
+runTimeModifiable false;
+
+functions
+{
+    // Kutle agirlikli toplam basinc icin alan: total(p) = rho*p + 0.5*rho*|U|^2 [Pa]
+    totalPressure
+    {
+        type            pressure;
+        libs            (fieldFunctionObjects);
+        mode            total;
+        rho             rhoInf;
+        rhoInf          {{RHO}};
+        pRef            0;
+        executeControl  timeStep;
+        writeControl    writeTime;
+        log             false;
+    }
+
+    // Canli izleme + iraksama bekcisi: max|U| log'a basilir
+    minMax
+    {
+        type            fieldMinMax;
+        libs            (fieldFunctionObjects);
+        mode            magnitude;
+        fields          (U p);
+        writeControl    timeStep;
+        log             true;
+    }
+
+{{PATCH_FUNCTIONS}}
+{{EXTRA_FUNCTIONS}}
+}
+
+// ************************************************************************* //

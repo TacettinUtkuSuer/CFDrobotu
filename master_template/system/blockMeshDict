@@ -1,0 +1,76 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| CFD_ENGINE master_template - OpenFOAM ESI v2406                            |
+| setup_tool.py uretir; yer tutucu alanlari core/cfd.py doldurur           |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    location    "system";
+    object      blockMeshDict;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+scale   1;
+
+vertices
+(
+    ({{XMIN}} {{YMIN}} {{ZMIN}})
+    ({{XMAX}} {{YMIN}} {{ZMIN}})
+    ({{XMAX}} {{YMAX}} {{ZMIN}})
+    ({{XMIN}} {{YMAX}} {{ZMIN}})
+    ({{XMIN}} {{YMIN}} {{ZMAX}})
+    ({{XMAX}} {{YMIN}} {{ZMAX}})
+    ({{XMAX}} {{YMAX}} {{ZMAX}})
+    ({{XMIN}} {{YMAX}} {{ZMAX}})
+);
+
+blocks
+(
+    hex (0 1 2 3 4 5 6 7) ({{NX}} {{NY}} {{NZ}}) simpleGrading (1 1 1)
+);
+
+edges
+(
+);
+
+boundary
+(
+    {{NAME_XMIN}}
+    {
+        type patch;
+        faces ((0 4 7 3));
+    }
+    {{NAME_XMAX}}
+    {
+        type patch;
+        faces ((2 6 5 1));
+    }
+    {{NAME_YMIN}}
+    {
+        type patch;
+        faces ((1 5 4 0));
+    }
+    {{NAME_YMAX}}
+    {
+        type patch;
+        faces ((3 7 6 2));
+    }
+    {{NAME_ZMIN}}
+    {
+        type patch;
+        faces ((0 3 2 1));
+    }
+    {{NAME_ZMAX}}
+    {
+        type patch;
+        faces ((4 5 6 7));
+    }
+);
+
+mergePatchPairs
+(
+);
+
+// ************************************************************************* //

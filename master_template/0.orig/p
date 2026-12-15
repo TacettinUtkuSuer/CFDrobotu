@@ -1,0 +1,41 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| CFD_ENGINE master_template - OpenFOAM ESI v2406                            |
+| setup_tool.py uretir; yer tutucu alanlari core/cfd.py doldurur           |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       volScalarField;
+    location    "0";
+    object      p;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+// Kinematik basinc (p/rho) [m2/s2]; raporda rho ile carpilip Pa'ya cevrilir.
+dimensions      [0 2 -2 0 0 0 0];
+
+internalField   uniform 0;
+
+boundaryField
+{
+    "inlet.*"
+    {
+        type            zeroGradient;
+    }
+    "outlet.*"
+    {
+        type            fixedValue;
+        value           uniform 0;
+    }
+    "(wall|body).*"
+    {
+        type            zeroGradient;
+    }
+    "(tunnel|background).*"
+    {
+        type            slip;
+    }
+}
+
+// ************************************************************************* //

@@ -1,0 +1,7 @@
+runs/
+geometries/
+.git/
+*.tar
+*.tar.gz
+results*.csv
+__pycache__/

@@ -1,0 +1,16 @@
+# Agir / gecici ciktilar (repo < 1 MB kalir)
+runs/
+results.csv
+results_pending.csv
+*.tar
+*.tar.gz
+geometries/*.step
+geometries/*.stp
+geometries/*.stl
+geometries/_gen/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.log
+.streamlit/secrets.toml
+docker/certs/*.crt

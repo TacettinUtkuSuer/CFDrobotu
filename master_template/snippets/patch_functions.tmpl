@@ -1,0 +1,40 @@
+    flow_{{PATCH}}
+    {
+        type            surfaceFieldValue;
+        libs            (fieldFunctionObjects);
+        writeControl    timeStep;
+        writeInterval   1;
+        log             false;
+        writeFields     false;
+        regionType      patch;
+        name            {{PATCH}};
+        operation       sum;
+        fields          (phi);
+    }
+    flowmag_{{PATCH}}
+    {
+        type            surfaceFieldValue;
+        libs            (fieldFunctionObjects);
+        writeControl    timeStep;
+        writeInterval   1;
+        log             false;
+        writeFields     false;
+        regionType      patch;
+        name            {{PATCH}};
+        operation       sumMag;
+        fields          (phi);
+    }
+    press_{{PATCH}}
+    {
+        type            surfaceFieldValue;
+        libs            (fieldFunctionObjects);
+        writeControl    timeStep;
+        writeInterval   1;
+        log             false;
+        writeFields     false;
+        regionType      patch;
+        name            {{PATCH}};
+        operation       weightedAverage;
+        weightField     phi;
+        fields          (p total(p));
+    }

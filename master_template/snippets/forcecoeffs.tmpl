@@ -1,0 +1,18 @@
+    forceCoeffs
+    {
+        type            forceCoeffs;
+        libs            (forces);
+        writeControl    timeStep;
+        writeInterval   1;
+        log             false;
+        patches         ("body.*");
+        rho             rhoInf;
+        rhoInf          {{RHO}};
+        magUInf         {{U_MAG}};
+        lRef            {{LREF}};
+        Aref            {{AREF}};
+        CofR            {{COFR}};
+        dragDir         {{DRAG_DIR}};
+        liftDir         {{LIFT_DIR}};
+        pitchAxis       {{PITCH_AXIS}};
+    }

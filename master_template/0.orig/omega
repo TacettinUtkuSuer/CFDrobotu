@@ -1,0 +1,44 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| CFD_ENGINE master_template - OpenFOAM ESI v2406                            |
+| setup_tool.py uretir; yer tutucu alanlari core/cfd.py doldurur           |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       volScalarField;
+    location    "0";
+    object      omega;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+dimensions      [0 0 -1 0 0 0 0];
+
+internalField   uniform {{OMEGA_INIT}};
+
+boundaryField
+{
+    "inlet.*"
+    {
+        type            turbulentMixingLengthFrequencyInlet;
+        mixingLength    {{MIX_LENGTH}};
+        value           uniform {{OMEGA_INIT}};
+    }
+    "outlet.*"
+    {
+        type            inletOutlet;
+        inletValue      uniform {{OMEGA_INIT}};
+        value           uniform {{OMEGA_INIT}};
+    }
+    "(wall|body).*"
+    {
+        type            omegaWallFunction;
+        value           uniform {{OMEGA_INIT}};
+    }
+    "(tunnel|background).*"
+    {
+        type            slip;
+    }
+}
+
+// ************************************************************************* //
