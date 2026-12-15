@@ -5,3 +5,5 @@ Dockerfile text eol=lf
 *.bat text eol=crlf
 *.step binary
 *.stl binary
+
+*.woff2 binary

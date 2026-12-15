@@ -23,6 +23,7 @@ cfd.bat run geometries\test_manifold_2outlet.step --vel 2 --inlet-dir -x --outle
 | **Sızdırmaz STL** | STEP katısı tek seferde, ortak kenar düğümleri korunarak üçgenlenir; giriş/çıkış/duvar bölgeleri aynı kapalı yüzeyden ayrılır (T-junction sızıntısı olmaz). |
 | **Cidarlı parça desteği** | İçi boş gerçek parça (metal gövde) yüklenebilir: düz ağızlar otomatik tapalanır, iç boşluk akışkan hacmi olur (`--extract-fluid`). |
 | **3B önizleme** | Analizden önce döndürülebilir model: giriş/çıkış/duvar renkli, akış yönü oklu, ağız tablosu (Dh, alan, normal). |
+| **Profesyonel arayüz** | Koyu tema (grafit + petrol), gömülü Inter/JetBrains Mono, aşama göstergesi ve ilerleme çubuğu, metrik kartları; tamamen çevrimdışı. |
 | **3B sonuç görüntüleyici** | Duvar basıncı, X/Y/Z kesitleri, hıza göre renkli akım çizgileri; tek dosya, çevrimdışı HTML olarak paylaşım (`export3d`). |
 | **Çoklu çıkış** | Aynı düzlemdeki kopuk ağızlar otomatik `outlet_1`, `outlet_2`… olur; her çıkışın debi payı raporlanır. |
 | **Doğrulanmış giriş yönü** | Hız vektörü, yüzey normaline körü körüne güvenilmeden "içeride mi?" testiyle akışkanın içine yöneltilir. |
@@ -146,7 +147,9 @@ cfd_engine/
 ├── baslat.bat, cfd.bat, export_offline.bat, import_offline.bat
 ├── setup_tool.py        # master_template/, test geometrileri, ROUTER.md ve docs/ kurar
 ├── cfd_tool.py          # CLI: run, opt, sweep, compare, export3d, clean
-├── app.py               # Streamlit arayuzu
+├── app.py               # Streamlit arayuzu (sayfa duzeni)
+├── ui/                  # theme.css + components.py (koyu tema, HTML bilesenleri)
+├── static/fonts/        # Inter + JetBrains Mono (OFL, cevrimdisi)
 ├── core/                # cad.py, cfd.py, report.py, view3d.py (tek sorumluluklu moduller)
 ├── docs/                # 01_CAD_BUILDER, 02_CFD_RUNNER, 03_REPORT_READER (AI rehberleri)
 ├── master_template/     # Sabit OpenFOAM v2406 sozlukleri

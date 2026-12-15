@@ -40,6 +40,10 @@ Her `CODE` gorevinde:
 - Akim cizgisi izleyicisi alan disina adim atabilir: noktalar `find_containing_cell` ile suzulur, sicramalar kesilir.
 - 3B gorunum plotly ile (Streamlit plotly.js'i gomulu tasir; HTML disa aktarimi JS'i dosyaya katar -> cevrimdisi).
   Onizleme/on kontrol kilitsizdir (`<vaka>__dry` calisma klasoru), calisan analizi beklemez.
+- Arayuz temasi: .streamlit/config.toml (renk, static/fonts gomulu yazi tipi) + ui/theme.css + ui/components.py.
+  Palet notr grafit + tek vurgu petrol (#1fa198); mavi/mor isilti ve gradyan KULLANILMAZ (kullanici istegi).
+  Kenarlikli kartlar `st.container(border=True, key="card_*")` -> CSS `[class*="st-key-card_"]`.
+  fileWatcherType=none: ui/ ve core/ degisiklikleri icin Streamlit yeniden baslatilmali (docker compose restart).
 
 ## Faz ilerleme tablosu
 | Faz | Icerik | Durum |
@@ -50,3 +54,4 @@ Her `CODE` gorevinde:
 | 3  | opt (LHS + bounded/Powell), sweep, compare, parametric_elbow.py | TAMAM |
 | 4  | app.py, baslat.bat, ROUTER.md + docs/, README.md, USAGE.md | TAMAM |
 | 5  | 3B onizleme, --extract-fluid (cidarli parca), 3B sonuc goruntuleyici, export3d | TAMAM |
+| 6  | Koyu profesyonel arayuz (grafit + petrol, Inter/JetBrains Mono gomulu, ui/) | TAMAM |

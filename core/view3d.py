@@ -12,11 +12,11 @@ from pathlib import Path
 
 import numpy as np
 
-PORT_COLORS = {"inlet": "#2da44e", "outlet": ["#d1242f", "#e16f24", "#bf3989", "#8250df", "#cf222e", "#9a6700"]}
-WALL_COLOR = "#8c959f"
-BODY_COLOR = "#4f81bd"
-LAYER_LABELS = {"wall": "Duvar / cisim yuzeyi", "s0": "Kesit X (merkez)", "s1": "Kesit Y (merkez)",
-                "s2": "Kesit Z (merkez)", "stream": "Akim cizgileri"}
+PORT_COLORS = {"inlet": "#4cae7f", "outlet": ["#dc6a5f", "#fb923c", "#b0a58f", "#8c8f97", "#d6a243", "#8fa7bd"]}
+WALL_COLOR = "#7d8798"
+BODY_COLOR = "#1fa198"
+LAYER_LABELS = {"wall": "Duvar / cisim yüzeyi", "s0": "Kesit X (merkez)", "s1": "Kesit Y (merkez)",
+                "s2": "Kesit Z (merkez)", "stream": "Akım çizgileri"}
 FIELDS = {"U": ("|U| [m/s]", "Turbo"), "p": ("p [Pa]", "RdBu_r")}
 
 
@@ -25,12 +25,33 @@ def _go():
     return go
 
 
+# koyu muhendislik temasi (arayuz ui/theme.css ile ayni palet)
+DARK = {"bg": "#0e0f11", "panel": "#141518", "grid": "#25282d", "axis": "#383c44", "text": "#d4d5d2", "muted": "#9a9da5"}
+FONT = "Inter, Segoe UI, system-ui, sans-serif"
+
+
+def _axis(title: str) -> dict:
+    return dict(title=dict(text=title, font=dict(size=11, color=DARK["muted"])), backgroundcolor=DARK["panel"],
+                showbackground=True, gridcolor=DARK["grid"], zerolinecolor=DARK["axis"], linecolor=DARK["axis"],
+                tickfont=dict(size=10, color=DARK["muted"]), showspikes=False)
+
+
 def _layout(fig, title: str):
-    fig.update_layout(title=dict(text=title, x=0.01, font=dict(size=14)), height=620,
-                      margin=dict(l=0, r=0, t=40, b=0), legend=dict(itemsizing="constant", x=0.01, y=0.95),
-                      scene=dict(aspectmode="data", xaxis_title="x [mm]", yaxis_title="y [mm]", zaxis_title="z [mm]",
-                                 camera=dict(eye=dict(x=1.4, y=-1.6, z=1.0))),
+    fig.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                      font=dict(family=FONT, color=DARK["text"], size=12),
+                      title=dict(text=title, x=0.015, y=0.975, font=dict(size=13, color=DARK["text"])), height=640,
+                      margin=dict(l=0, r=0, t=36, b=0),
+                      legend=dict(itemsizing="constant", x=0.01, y=0.95, bgcolor="rgba(22,23,26,.75)",
+                                  bordercolor=DARK["grid"], borderwidth=1, font=dict(size=11)),
+                      hoverlabel=dict(bgcolor="#1c1e22", bordercolor="#383c44", font=dict(family=FONT, color="#e9e9e6")),
+                      scene=dict(aspectmode="data", xaxis=_axis("x [mm]"), yaxis=_axis("y [mm]"), zaxis=_axis("z [mm]"),
+                                 bgcolor="rgba(0,0,0,0)", camera=dict(eye=dict(x=1.4, y=-1.6, z=1.0))),
                       uirevision="keep")
+    for tr in fig.data:  # renk cubuklarini temaya uydur
+        cb = getattr(tr, "colorbar", None) if tr.type == "mesh3d" else None
+        if cb is not None and getattr(tr, "showscale", False):
+            tr.update(colorbar=dict(thickness=12, outlinewidth=0, tickfont=dict(color=DARK["muted"], size=10),
+                                    title=dict(font=dict(color=DARK["text"], size=11)), len=0.7))
     return fig
 
 
@@ -88,13 +109,13 @@ def preview_figure(data: dict, show_ghost: bool = True):
         traces.append(_mesh(go, v, sel, color=color, opacity=op, name=nm, showlegend=True, hoverinfo="name"))
     if show_ghost and "ghost_v" in data:
         traces.append(_mesh(go, data["ghost_v"], data["ghost_f"], color="#c9a227", opacity=0.12,
-                            name="orijinal parca (cidar)", showlegend=True, hoverinfo="name"))
+                            name="orijinal parça (cidar)", showlegend=True, hoverinfo="name"))
     size = float(np.linalg.norm(np.ptp(v, axis=0)))
     if meta.get("flow") == "external":
         d = np.array(meta.get("flow_dir", [1, 0, 0]), float)
         c = np.array(meta.get("body_center", v.mean(0) / 1000)) * 1000
         start = c - d * (0.5 * float(np.ptp(v @ d)) + 0.45 * size)
-        traces += _arrow(go, start, d, 0.3 * size, "#0969da", "akis yonu", "akis")
+        traces += _arrow(go, start, d, 0.3 * size, "#0969da", "akış yönü", "akış")
     else:
         for nm, p in meta.get("ports", {}).items():
             c = np.array(p["center"]) * 1000
@@ -106,35 +127,35 @@ def preview_figure(data: dict, show_ghost: bool = True):
                 idx = [k for k in meta["ports"] if k.startswith("outlet")].index(nm)
                 traces += _arrow(go, c, n_out, L, PORT_COLORS["outlet"][idx % 6], nm, nm)
     fig = go.Figure(traces)
-    return _layout(fig, "Geometri onizleme - yamalar ve akis yonu")
+    return _layout(fig, "Geometri önizleme · yamalar ve akış yönü")
 
 
 def preview_table(meta: dict) -> list[dict]:
     rows = []
     for nm, p in meta.get("ports", {}).items():
         c = np.array(p["center"]) * 1000
-        rows.append({"yama": nm, "Dh [mm]": round(p["dh_m"] * 1000, 3), "alan [mm2]": round(p["area_m2"] * 1e6, 2),
+        rows.append({"yama": nm, "Dh [mm]": round(p["dh_m"] * 1000, 3), "alan [mm²]": round(p["area_m2"] * 1e6, 2),
                      "merkez [mm]": f"({c[0]:.1f}, {c[1]:.1f}, {c[2]:.1f})",
-                     "dis normal": "(" + ", ".join(f"{x:+.2f}" for x in p["normal_out"]) + ")"})
+                     "dış normal": "(" + ", ".join(f"{x:+.2f}" for x in p["normal_out"]) + ")"})
     return rows
 
 
 def preview_facts(meta: dict) -> dict:
     lo, hi = np.array(meta["bbox_min"]) * 1000, np.array(meta["bbox_max"]) * 1000
     ext = hi - lo
-    facts = {"Boyutlar [mm]": f"{ext[0]:.4g} x {ext[1]:.4g} x {ext[2]:.4g}",
-             "Hacim [cm3]": f"{meta['volume_m3'] * 1e6:.4g}",
-             "Yuzey alani [cm2]": f"{meta['surface_area_m2'] * 1e4:.4g}",
-             "Uclgen": f"{meta['n_triangles']:,}"}
+    facts = {"Boyutlar [mm]": f"{ext[0]:.4g} × {ext[1]:.4g} × {ext[2]:.4g}",
+             "Hacim [cm³]": f"{meta['volume_m3'] * 1e6:.4g}",
+             "Yüzey alanı [cm²]": f"{meta['surface_area_m2'] * 1e4:.4g}",
+             "Üçgen": f"{meta['n_triangles']:,}"}
     if meta.get("flow") == "external":
-        facts["Aref [cm2]"] = f"{meta['aref_m2'] * 1e4:.4g}"
+        facts["Aref [cm²]"] = f"{meta['aref_m2'] * 1e4:.4g}"
         facts["Lref [mm]"] = f"{meta['lref_m'] * 1e3:.4g}"
     else:
-        facts["Dh giris [mm]"] = f"{meta['dh_m'] * 1e3:.4g}"
-        facts["Yonler"] = f"{meta.get('inlet_dir_used', '?')} -> {meta.get('outlet_dirs_used', '?')}"
+        facts["Dh giriş [mm]"] = f"{meta['dh_m'] * 1e3:.4g}"
+        facts["Yönler"] = f"{meta.get('inlet_dir_used', '?')} → {meta.get('outlet_dirs_used', '?')}"
     x = meta.get("fluid_extracted")
     if x:
-        facts["Akiskan hacmi"] = f"cikarildi ({x['openings']} agiz)"
+        facts["Akışkan hacmi"] = f"çıkarıldı ({x['openings']} ağız)"
     return facts
 
 
@@ -226,14 +247,16 @@ def result_figure(data: dict, field: str = "U", layers: list[str] | None = None,
             tr.update(lighting=dict(ambient=1.0, diffuse=0.0, specular=0.0, fresnel=0.0))  # kesit: golgesiz, gercek renk
             traces.append(tr)
     fig = go.Figure(traces)
-    return _layout(fig, f"Sonuc - {label}")
+    return _layout(fig, f"Sonuç · {label}")
 
 
 def figure_html(fig, title: str) -> str:
     """Tek dosya, cevrimdisi (plotly.js gomulu) HTML."""
+    style = (f"<style>html,body{{margin:0;background:{DARK['bg']};color:{DARK['text']};font-family:{FONT}}}"
+             "body{padding:12px}</style>")
     return fig.to_html(include_plotlyjs=True, full_html=True, config={"displaylogo": False},
-                       default_width="100%", default_height="92vh").replace(
-        "<head>", f"<head><meta charset='utf-8'><title>{title}</title>", 1)
+                       default_width="100%", default_height="94vh").replace(
+        "<head>", f"<head><meta charset='utf-8'><title>{title}</title>{style}", 1)
 
 
 def export_html(npz: Path, out: Path, field: str = "U") -> Path:
