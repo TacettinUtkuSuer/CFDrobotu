@@ -201,7 +201,11 @@ def physics_form(prefix: str, quality_default: str) -> list[str]:
     else:
         fdir = "+x"
         ind = c[3].selectbox("Giris yonu", ["(otomatik)"] + DIRS, key=f"{prefix}_in")
-        outd = st.text_input("Cikis yon(ler)i (bos: otomatik; coklu: +y,-y)", "", key=f"{prefix}_out")
+        c2 = st.columns([3, 2])
+        outd = c2[0].text_input("Cikis yon(ler)i (bos: otomatik; coklu: +y,-y)", "", key=f"{prefix}_out")
+        xf = c2[1].selectbox("Akiskan hacmi (cidarli parca)", ["auto", "on", "off"], key=f"{prefix}_xf",
+                             help="auto: delikli uc yuzeyli (ici bos) parcada ic hacmi otomatik cikarir | "
+                                  "on: zorla | off: STEP zaten akiskan hacmi")
     args = ["--vel", f"{vel:g}", "--flow", flow, "--fluid", fluid, "--quality", qual, "--turb", turb,
             "--iter", str(int(iters)), "--scale", f"{SCALES[scale_lbl]:g}"]
     if flow == "external":
@@ -211,6 +215,8 @@ def physics_form(prefix: str, quality_default: str) -> list[str]:
             args.append(f"--inlet-dir={ind}")
         if outd.strip():
             args.append(f"--outlet-dir={outd.strip()}")
+        if xf != "auto":
+            args += ["--extract-fluid", xf]
     with st.expander("Gelismis ayarlar"):
         c = st.columns(4)
         cores = c[0].text_input("Cekirdek", "auto", key=f"{prefix}_cores")
@@ -272,27 +278,86 @@ def sidebar() -> None:
 def tab_run() -> None:
     st.subheader("Tekli analiz")
     c1, c2 = st.columns([3, 2])
-    with c1:
-        geoms = list_geometries()
-        src = st.selectbox("Geometri (geometries/)", geoms, index=0 if geoms else None,
-                           help="STEP: tek akiskan hacmi / cisim. Klasor: inlet.stl, outlet*.stl, wall.stl")
     with c2:
         up = st.file_uploader("veya STEP/STL yukle", type=["step", "stp", "stl"])
-        if up is not None:
+        if up is not None and st.session_state.get("uploaded_id") != up.file_id:
             dst = GEOM_DIR / Path(up.name).name
+            GEOM_DIR.mkdir(exist_ok=True)
             dst.write_bytes(up.getbuffer())
-            st.success(f"Kaydedildi: geometries/{dst.name} (listeden secin)")
+            st.session_state["uploaded_id"] = up.file_id
+            st.session_state["run_src"] = str(dst.relative_to(ROOT))
+            st.session_state["auto_preview"] = True
+    with c1:
+        geoms = list_geometries()
+        if st.session_state.get("run_src") not in geoms:
+            st.session_state.pop("run_src", None)
+        src = st.selectbox("Geometri (geometries/)", geoms, index=0 if geoms else None, key="run_src",
+                           help="STEP: akiskan hacmi, cidarli parca (ic hacim otomatik cikarilir) veya dis akis "
+                                "cismi. Klasor: inlet.stl, outlet*.stl, wall.stl")
     args = physics_form("run", "medium")
     name = st.text_input("Vaka adi (bos: dosya adi)", "", key="run_name")
-    c = st.columns(2)
-    if src:
-        base = ["run", src, *args] + (["--name", name] if name.strip() else [])
-        if c[0].button("🔎 On kontrol (dry-run)", use_container_width=True):
-            start_job(base + ["--dry-run"], f"on kontrol: {Path(src).name}")
-        if c[1].button("▶ Analizi Baslat", type="primary", use_container_width=True):
-            start_job(base, f"analiz: {name or Path(src).stem}")
-    else:
+    c = st.columns(3)
+    if not src:
         st.info("geometries/ klasorune bir .step dosyasi koyun veya yukleyin.")
+        return
+    base = ["run", src, *args] + (["--name", name] if name.strip() else [])
+    if c[0].button("🧊 3B Onizleme", use_container_width=True) or st.session_state.pop("auto_preview", False):
+        run_preview(src, args)
+    if c[1].button("🔎 On kontrol (dry-run)", use_container_width=True):
+        start_job(base + ["--dry-run"], f"on kontrol: {Path(src).name}")
+    if c[2].button("▶ Analizi Baslat", type="primary", use_container_width=True):
+        start_job(base, f"analiz: {name or Path(src).stem}")
+    pv = st.session_state.get("preview")
+    if pv and pv["src"] == src:
+        render_preview(pv)
+
+
+def run_preview(src: str, args: list[str]) -> None:
+    """Kilitsiz on ucus + 3B onizleme verisi (calisan analizi etkilemez)."""
+    UI_DIR.mkdir(parents=True, exist_ok=True)
+    npz = UI_DIR / "preview.npz"
+    npz.unlink(missing_ok=True)
+    cmd = [sys.executable, str(ROOT / "cfd_tool.py"), "run", src, *args, "--preview-out", str(npz)]
+    with st.spinner("Geometri hazirlaniyor (izole CAD alt sureci)..."):
+        try:
+            r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=240)
+            log, ok = (r.stdout + r.stderr).strip(), r.returncode == 0 and npz.exists()
+        except subprocess.TimeoutExpired:
+            log, ok = "Onizleme 240 sn icinde bitmedi (cok buyuk geometri?).", False
+    st.session_state["preview"] = {"src": src, "npz": str(npz), "log": log, "ok": ok, "t": time.time(),
+                                   "args": " ".join(args)}
+
+
+def render_preview(pv: dict) -> None:
+    from core import view3d as V
+    st.markdown("##### 🧊 Geometri onizleme")
+    if not pv["ok"]:
+        st.error("On kontrol basarisiz; ayrinti asagida. Ayarlari degistirip tekrar onizleyin.")
+        st.code(pv["log"][-3000:], language="text")
+        return
+    try:
+        data = V.load_preview(pv["npz"])
+    except Exception as e:  # noqa: BLE001
+        st.error(f"Onizleme verisi okunamadi: {e}")
+        return
+    meta = data["meta"]
+    facts = V.preview_facts(meta)
+    cols = st.columns(len(facts))
+    for col, (k, v) in zip(cols, facts.items()):
+        col.markdown(f"<div style='font-size:12px;color:#59636e'>{k}</div><div style='font-weight:600'>{v}</div>",
+                     unsafe_allow_html=True)
+    ghost = "ghost_v" in data and st.checkbox("Orijinal parcayi (cidar) yari saydam goster", True, key="pv_ghost")
+    st.plotly_chart(V.preview_figure(data, show_ghost=ghost), config={"displaylogo": False}, key="pv_chart")
+    rows = V.preview_table(meta)
+    if rows:
+        st.dataframe(rows, hide_index=True, use_container_width=True)
+    for w in meta.get("notes", []):
+        st.info(w)
+    for w in meta.get("warnings", []):
+        st.warning(w)
+    with st.expander("On kontrol cikti (seffaflik kutusu)"):
+        st.code(pv["log"][-4000:], language="text")
+        st.caption(f"Ayarlar: {pv['args']}")
 
 
 def tab_opt() -> None:
@@ -342,6 +407,57 @@ def tab_compare() -> None:
         st.components.v1.html(out.read_text(encoding="utf-8"), height=1100, scrolling=True)
 
 
+def list_view3d_cases() -> list[str]:
+    return [c for c in list_cases() if (RUNS_DIR / c / "view3d.npz").exists()]
+
+
+def result_viewer(case: str, key: str) -> None:
+    """Etkilesimli 3B sonuc: alan, katmanlar, saydamlik, cevrimdisi HTML indirme."""
+    from core import view3d as V
+    npz = RUNS_DIR / case / "view3d.npz"
+    if not npz.exists():
+        st.info("Bu vakada 3B sonuc verisi yok (eski surum). Yeniden cozmek icin --force ile calistirin.")
+        return
+    try:
+        data = V.load_result(npz)
+    except Exception as e:  # noqa: BLE001
+        st.error(f"3B veri okunamadi: {e}")
+        return
+    av = V.available_layers(data)
+    c = st.columns([1, 3, 1, 1])
+    field = c[0].radio("Renk alani", list(V.FIELDS), format_func=lambda f: V.FIELDS[f][0], key=f"{key}_fld")
+    layers = c[1].multiselect("Katmanlar", av, default=V.default_layers(data), format_func=V.LAYER_LABELS.get,
+                              key=f"{key}_lay")
+    op = c[2].slider("Duvar saydamligi", 0.05, 1.0, 0.25, 0.05, key=f"{key}_op")
+    clip = c[3].slider("Renk kirpma %", 0.0, 10.0, 1.0, 0.5, key=f"{key}_clip",
+                       help="Uc degerleri (tekil noktalar) renk olceginden atar")
+    fig = V.result_figure(data, field=field, layers=layers, wall_opacity=op, clip_pct=clip)
+    st.plotly_chart(fig, config={"displaylogo": False}, key=f"{key}_chart")
+    st.caption("Fare: sol tus dondur · tekerlek yakinlastir · sag tus kaydir · lejanttan katman ac/kapat. "
+               "Duvar katmani p seciliyken duvar basinc dagilimini gosterir.")
+    c = st.columns([1, 2])
+    if c[0].button("📦 Paylasilabilir HTML hazirla", key=f"{key}_mk",
+                   help="plotly.js gomulu tek dosya (~5 MB); internet olmadan her tarayicida acilir"):
+        out = RUNS_DIR / case / f"view3d_{field}.html"
+        out.write_text(V.figure_html(fig, f"{case}_3B"), encoding="utf-8")
+        st.session_state[f"{key}_html"] = str(out)
+    ready = st.session_state.get(f"{key}_html")
+    if ready and Path(ready).exists() and Path(ready).parent.name == case:
+        c[1].download_button("⬇ HTML indir", Path(ready).read_bytes(), file_name=f"{case}_{Path(ready).name}",
+                             mime="text/html", key=f"{key}_dl")
+        c[1].caption(f"Diskte: runs/{case}/{Path(ready).name}")
+
+
+def tab_3d() -> None:
+    st.subheader("3B sonuc goruntuleyici")
+    cases = list_view3d_cases()
+    if not cases:
+        st.info("Henuz 3B veri iceren vaka yok. Bir analiz tamamlandiginda burada gorunur.")
+        return
+    pick = st.selectbox("Vaka", cases, key="v3d_case")
+    result_viewer(pick, "v3d")
+
+
 def tab_history() -> None:
     st.subheader("Arsiv")
     if not RESULTS_CSV.exists():
@@ -367,27 +483,35 @@ def tab_history() -> None:
     cases = [c for c in df["case_name"].astype(str).unique()[::-1] if (RUNS_DIR / c / "report.html").exists()]
     pick = st.selectbox("Rapor goster", ["-"] + cases)
     if pick != "-":
+        if (RUNS_DIR / pick / "view3d.npz").exists() and st.toggle("3B sonucu da goster", key="hist_3d"):
+            result_viewer(pick, "hist")
         show_report(pick)
 
 
 def main() -> None:
     sidebar()
     st.title("CFD_ENGINE")
-    tabs = st.tabs(["1. Analiz (Run)", "2. Optimizasyon & Tarama (Opt / Sweep)", "3. Kiyaslama (Compare)",
-                    "4. Arsiv (History)"])
+    tabs = st.tabs(["1. Analiz (Run)", "2. 3B Sonuc", "3. Optimizasyon & Tarama (Opt / Sweep)",
+                    "4. Kiyaslama (Compare)", "5. Arsiv (History)"])
     with tabs[0]:
         tab_run()
     with tabs[1]:
-        tab_opt()
+        tab_3d()
     with tabs[2]:
-        tab_compare()
+        tab_opt()
     with tabs[3]:
+        tab_compare()
+    with tabs[4]:
         tab_history()
     st.divider()
     st.markdown("#### Canli cikti (son 80 satir)")
     live_panel()
     if st.session_state.get("show_report"):
-        show_report(st.session_state["show_report"])
+        case = st.session_state["show_report"]
+        if (RUNS_DIR / case / "view3d.npz").exists():
+            st.markdown(f"#### 🧊 3B sonuc: {case}")
+            result_viewer(case, "last")
+        show_report(case)
 
 
 main()

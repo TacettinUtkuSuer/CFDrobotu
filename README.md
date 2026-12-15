@@ -21,6 +21,9 @@ cfd.bat run geometries\test_manifold_2outlet.step --vel 2 --inlet-dir -x --outle
 |------|----------|
 | **Birim sigortası** | Ölçek sonrası parça 1 mm'den küçük veya 50 m'den büyükse yanlış Reynolds sayısıyla koşmaz; doğru `--scale` önerir. |
 | **Sızdırmaz STL** | STEP katısı tek seferde, ortak kenar düğümleri korunarak üçgenlenir; giriş/çıkış/duvar bölgeleri aynı kapalı yüzeyden ayrılır (T-junction sızıntısı olmaz). |
+| **Cidarlı parça desteği** | İçi boş gerçek parça (metal gövde) yüklenebilir: düz ağızlar otomatik tapalanır, iç boşluk akışkan hacmi olur (`--extract-fluid`). |
+| **3B önizleme** | Analizden önce döndürülebilir model: giriş/çıkış/duvar renkli, akış yönü oklu, ağız tablosu (Dh, alan, normal). |
+| **3B sonuç görüntüleyici** | Duvar basıncı, X/Y/Z kesitleri, hıza göre renkli akım çizgileri; tek dosya, çevrimdışı HTML olarak paylaşım (`export3d`). |
 | **Çoklu çıkış** | Aynı düzlemdeki kopuk ağızlar otomatik `outlet_1`, `outlet_2`… olur; her çıkışın debi payı raporlanır. |
 | **Doğrulanmış giriş yönü** | Hız vektörü, yüzey normaline körü körüne güvenilmeden "içeride mi?" testiyle akışkanın içine yöneltilir. |
 | **Uyarlanır ağ bütçesi** | Arka plan hücresi akışkan hacminden, yüzey seviyesi hidrolik çaptan türetilir; RAM patlamaz. |
@@ -41,19 +44,20 @@ cfd.bat run geometries\test_manifold_2outlet.step --vel 2 --inlet-dir -x --outle
    |  cfd.bat (terminal)          baslat.bat -> tarayici --app penceresi
    v                                          v
  +----------------------------- Docker: cfd_engine:2406 ------------------------------+
- |  cfd_tool.py  (run | opt | sweep | compare | clean, PID kilidi, ozet kutusu)        |
+ |  cfd_tool.py  (run | opt | sweep | compare | export3d | clean, PID kilidi, kutu)    |
  |     |                         ^                                                     |
- |     |                    app.py (Streamlit, 4 sekme, 80 satir halka tampon, Durdur) |
+ |     |                    app.py (Streamlit, 5 sekme, 3B onizleme/sonuc, Durdur)     |
  |     v                                                                               |
  |  core/cad.py  --[izole alt surec, 30 sn]-->  build123d / OpenCASCADE / trimesh       |
- |     |  birim sigortasi, sizdirmaz STL, coklu cikis, giris yonu, locationInMesh, Aref |
+ |     |  akiskan hacmi cikarma, birim sigortasi, sizdirmaz STL, coklu cikis, Aref      |
  |     v                                                                               |
  |  core/cfd.py  -- /tmp/cfd_work/<vaka> (hizli Linux diski) --------------------------|
  |     |  master_template/ -> blockMesh -> surfaceFeatureExtract -> snappyHexMesh      |
  |     |  -> checkMesh -> decomposePar -> potentialFoam -> simpleFoam (bekci) ->        |
  |     |  reconstructPar   [sert timeout + surec grubu temizligi + MPI yedegi]          |
  |     v                                                                               |
- |  core/report.py -- metrikler, 5 saglik uyarisi, grafikler, PyVista kesit (izole)     |
+ |  core/report.py -- metrikler, 5 saglik uyarisi, grafikler, PyVista kesit + 3B veri  |
+ |  core/view3d.py -- plotly sahneleri (onizleme / sonuc), cevrimdisi HTML             |
  +-------------------------------------|----------------------------------------------+
                                        v
               /workspace/runs/<vaka>/report.html + summary.json   results.csv
@@ -81,7 +85,7 @@ Ardından:
 - **Masaüstü arayüzü:** `baslat.bat`'a çift tıklayın (Edge/Chrome sekmesiz pencerede `http://localhost:8501`).
 - **Terminal:** `cfd.bat run geometries\test_pipe_internal.step --vel 2`
 
-OpenFOAM şablonu (`master_template/`) depoda hazırdır. 3 doğrulama geometrisi (`.step` dosyaları git'e girmez)
+OpenFOAM şablonu (`master_template/`) depoda hazırdır. 4 doğrulama geometrisi (`.step` dosyaları git'e girmez)
 motor ilk açıldığında otomatik üretilir. Elle yeniden kurmak için:
 `docker compose exec cfd python setup_tool.py`
 
@@ -122,6 +126,12 @@ cfd.bat sweep --script geometries/parametric_elbow.py --values "15,20;30,20;60,2
 cfd.bat compare test_pipe_internal elbow_opt_e001
 ```
 ```bash
+cfd.bat run geometries/test_manifold_hollow.step --vel 2 --inlet-dir -x --outlet-dir +y,-y
+```
+```bash
+cfd.bat export3d test_manifold_hollow
+```
+```bash
 cfd.bat clean --days 7
 ```
 
@@ -135,9 +145,9 @@ cfd_engine/
 ├── Dockerfile, entrypoint.sh, docker-compose.yml, requirements.txt
 ├── baslat.bat, cfd.bat, export_offline.bat, import_offline.bat
 ├── setup_tool.py        # master_template/, test geometrileri, ROUTER.md ve docs/ kurar
-├── cfd_tool.py          # CLI: run, opt, sweep, compare, clean
+├── cfd_tool.py          # CLI: run, opt, sweep, compare, export3d, clean
 ├── app.py               # Streamlit arayuzu
-├── core/                # cad.py, cfd.py, report.py (tek sorumluluklu moduller)
+├── core/                # cad.py, cfd.py, report.py, view3d.py (tek sorumluluklu moduller)
 ├── docs/                # 01_CAD_BUILDER, 02_CFD_RUNNER, 03_REPORT_READER (AI rehberleri)
 ├── master_template/     # Sabit OpenFOAM v2406 sozlukleri
 ├── geometries/          # STEP/STL ve parametrik betikler
@@ -149,7 +159,7 @@ cfd_engine/
 ## Yapay zekâ ile birlikte çalışma
 
 Araç kurulduktan sonra hiçbir yapay zekâ modelinin OpenFOAM sözlüğü yazmasına gerek kalmaz. Küçük ve ucuz bir model bile:
-1. `ROUTER.md`'yi okur (35 satır).
+1. `ROUTER.md`'yi okur (~30 satır).
 2. İhtiyaca göre yalnızca ilgili rehberi açar: `docs/01_CAD_BUILDER.md` (parametrik geometri),
    `docs/02_CFD_RUNNER.md` (komut) veya `docs/03_REPORT_READER.md` (sonuç yorumu).
 3. Çıktı olarak ya 20 satırlık bir `build123d` betiği ya da tek satırlık bir `cfd.bat` komutu üretir.
@@ -165,5 +175,6 @@ python -m unittest discover -s tests -v
 
 Uçtan uca doğrulama (Docker içinde): `test_pipe_internal` için ağ yakınsaması fast/medium/fine →
 ΔP<sub>total</sub> = 1,34 / 1,22 / 1,21 Pa. `test_manifold_2outlet` için debi dağılımı %50,0 / %50,0, kütle hatası < %0,001.
+Cidarlı `test_manifold_hollow` → çıkarılan akışkan hacmi 55,97 cm³ (analitik ≈ 55,8 cm³), aynı yüzey ağı ve %49,8 / %50,2 dağılım.
 
 Ayrıntılı kullanım için: **[USAGE.md](USAGE.md)**

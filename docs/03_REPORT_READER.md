@@ -20,6 +20,7 @@ outlet_splits, mesh_cells, warnings, status`
 | YPLUS | y+ 5-30 (tampon) veya > 300; kEpsilon icin < 30 | fine (katman) dene; goreli kiyasta tolere edilebilir |
 Ek bilgi kodlari: `MESH_RESOLUTION` (hedef cozunurluk tutmadi), `FAST_QUALITY` (Cd goreli), `LAYERS_DROPPED`
 (katmanli ag kotu, katmansiz kullanildi), `MPI_FALLBACK` (tek cekirdege dusuldu), `POTENTIAL_SKIPPED`.
+`[INFO] FLUID_EXTRACTED`: cidarli parcadan ic hacim cikarildi (hacimler yazilir; hata degildir).
 
 ## ERROR_DIGEST (5 satir)
 ```
@@ -34,7 +35,8 @@ FIX_HINT  : onerilen cozum
 | UNIT_SANITY_CHECK | olcek sonrasi boy < 1 mm veya > 50 m | FIX_HINT'teki `--scale` degerini kullan |
 | NOT_WATERTIGHT / NOT_SOLID | kapali kati degil | CAD'de bosluklari kapat, kati olarak disa aktar |
 | PORT_NOT_FOUND | verilen yonde duzlemsel agiz yok | FIX_HINT'teki yon listesinden sec |
-| INLET_DIR_FAIL / LOCATION_FAIL | hacim ici nokta bulunamadi | STEP'in akiskan hacmi oldugunu kontrol et |
+| INLET_DIR_FAIL / LOCATION_FAIL | hacim ici nokta bulunamadi | cidarli parcaysa `--extract-fluid on`; yoksa STEP'in akiskan hacmi oldugunu kontrol et |
+| NO_OPENING / NO_CAVITY / EXTRACT_FAIL | `--extract-fluid on` agiz/bosluk bulamadi | agizlar duz ve delikli olmali; olmuyorsa ic hacmi CAD'de cikar |
 | MESH_LEAK | ag disari tasti | geometri sizdiriyor; CAD'i onar |
 | PATCH_MISSING | agiz agda kayboldu | `--quality fine` veya agzi buyut |
 | BAD_MESH | checkMesh basarisiz | geometriyi sadelestir |

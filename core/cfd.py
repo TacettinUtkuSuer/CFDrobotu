@@ -59,6 +59,7 @@ class RunConfig:
     param_value: str = ""
     mode: str = "run"
     force: bool = False
+    extract_fluid: str = "auto"
 
     def resolved_rho(self) -> float:
         return float(self.rho if self.rho is not None else FLUIDS[self.fluid]["rho"])
@@ -140,6 +141,8 @@ def run_hash(cfg: RunConfig) -> str:
     for k in ("source", "name", "keep_mesh", "param_value", "mode", "force", "cores", "timeout"):
         p.pop(k, None)
     p["rho"], p["nu"] = cfg.resolved_rho(), cfg.resolved_nu()
+    if p.get("extract_fluid") == "auto":
+        p.pop("extract_fluid")  # varsayilan: eski onbellek imzalari gecerli kalir
     h = hashlib.sha256(_normalized_geometry_bytes(Path(cfg.source)))
     h.update(json.dumps(p, sort_keys=True).encode())
     return h.hexdigest()[:16]
@@ -783,11 +786,12 @@ def solve_case(case: Path, cfg: RunConfig, phys: dict, cores: int, runner: Stage
     return state, used, warnings
 
 
-def prepare_case(cfg: RunConfig, echo=print, lock: RunLock | None = None) -> tuple[Path, dict]:
+def prepare_case(cfg: RunConfig, echo=print, lock: RunLock | None = None,
+                 preview_file: str | None = None, work_suffix: str = "") -> tuple[Path, dict]:
     """Calisma klasorunu (/tmp/cfd_work/<vaka>) acar ve geometriyi izole alt surecte hazirlar."""
     from core.cad import prepare_geometry
 
-    name = safe_name(cfg.name or Path(cfg.source).stem)
+    name = safe_name(cfg.name or Path(cfg.source).stem) + work_suffix
     case = WORK_ROOT / name
     shutil.rmtree(case, ignore_errors=True)
     case.mkdir(parents=True)
@@ -796,7 +800,8 @@ def prepare_case(cfg: RunConfig, echo=print, lock: RunLock | None = None) -> tup
     echo("  [CAD] geometri hazirlaniyor (izole alt surec)")
     meta = prepare_geometry(cfg.source, str(case / "constant" / "triSurface"), cfg.flow, cfg.scale,
                             cfg.force_scale, cfg.inlet_dir, cfg.outlet_dir, cfg.flow_dir,
-                            timeout=cfg.stage_timeout("CAD"))
+                            timeout=cfg.stage_timeout("CAD"), extract_fluid=cfg.extract_fluid,
+                            preview_file=preview_file)
     return case, meta
 
 

@@ -34,6 +34,12 @@ Her `CODE` gorevinde:
 - trapFpe satiri ("Floating point exception trapping enabled") iraksama degildir.
 - STEP basligindaki FILE_NAME zaman damgasi SHA256 onbellek imzasindan cikarilir.
 - Kurumsal TLS proxy: kok sertifika `docker/certs/*.crt` -> imaj derlemesinde guvenilir yapilir.
+- Cidarli parca -> akiskan hacmi (core/cad.py:_extract_fluid): delikli duzlemsel uc yuzeyler dis teli boyunca
+  disari tapalanir; (buyuk kutu - tapali parca) icinde kutuya degmeyen en buyuk parca = akiskan. auto modda
+  delikli uc yuzey yoksa parcaya dokunulmaz; `extract_fluid=auto` onbellek imzasina girmez (eski imzalar gecerli).
+- Akim cizgisi izleyicisi alan disina adim atabilir: noktalar `find_containing_cell` ile suzulur, sicramalar kesilir.
+- 3B gorunum plotly ile (Streamlit plotly.js'i gomulu tasir; HTML disa aktarimi JS'i dosyaya katar -> cevrimdisi).
+  Onizleme/on kontrol kilitsizdir (`<vaka>__dry` calisma klasoru), calisan analizi beklemez.
 
 ## Faz ilerleme tablosu
 | Faz | Icerik | Durum |
@@ -43,3 +49,4 @@ Her `CODE` gorevinde:
 | 2  | core/report.py, 5 saglik uyarisi, SHA256 onbellek | TAMAM |
 | 3  | opt (LHS + bounded/Powell), sweep, compare, parametric_elbow.py | TAMAM |
 | 4  | app.py, baslat.bat, ROUTER.md + docs/, README.md, USAGE.md | TAMAM |
+| 5  | 3B onizleme, --extract-fluid (cidarli parca), 3B sonuc goruntuleyici, export3d | TAMAM |

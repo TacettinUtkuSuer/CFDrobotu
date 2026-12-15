@@ -356,6 +356,178 @@ def _slice_worker(a: dict) -> dict:
     return {"images": images}
 
 
+def view3d_data(case: Path, meta: dict, cfg, out: Path, timeout: float = 90.0) -> str | None:
+    """Etkilesimli 3B sonuc verisi (duvar basinci, 3 eksen kesiti, akim cizgileri) -> view3d.npz.
+
+    Ayri, zaman asimli alt surecte calisir; basarisizlik yalnizca uyari dondurur (analizi bozmaz).
+    """
+    args = {"cmd": "view3d", "case": str(case), "rho": cfg.resolved_rho(), "flow": cfg.flow,
+            "bbox_min": meta["bbox_min"], "bbox_max": meta["bbox_max"], "flow_dir": meta.get("flow_dir"),
+            "ports": meta.get("ports", {}), "inlet_inward": meta.get("inlet_inward"), "out": str(out)}
+    try:
+        call_python_module("core.report", args, timeout=timeout, stage="REPORT")
+        return None
+    except CFDError as e:
+        return e.reason
+    except Exception as e:  # noqa: BLE001
+        return f"{type(e).__name__}: {e}"
+
+
+V3D_MAX_TRI = 120_000
+
+
+def _poly_arrays(poly, fields: dict, rho: float):
+    """PolyData -> (noktalar [mm] float32, uclgenler int32, {alan: deger float32}) ."""
+    import numpy as np
+    poly = poly.triangulate()
+    if poly.n_cells > V3D_MAX_TRI:
+        dec = poly.decimate(1.0 - V3D_MAX_TRI / poly.n_cells)
+        poly = dec.sample(poly) if dec.n_points else poly
+    pts = (np.asarray(poly.points) * 1000).astype(np.float32)
+    tris = np.asarray(poly.faces).reshape(-1, 4)[:, 1:].astype(np.int32)
+    vals = {}
+    for key, kind in fields.items():
+        if key not in poly.point_data:
+            continue
+        v = np.asarray(poly.point_data[key])
+        vals[kind] = (np.linalg.norm(v, axis=1) if v.ndim == 2 else v * rho).astype(np.float32)
+    return pts, tris, vals
+
+
+def _view3d_worker(a: dict) -> dict:
+    os.environ.setdefault("PYVISTA_OFF_SCREEN", "true")
+    import numpy as np
+    import pyvista as pv
+
+    case = Path(a["case"])
+    rho = float(a["rho"])
+    reader = pv.OpenFOAMReader(str(case / "case.foam"))
+    if len(reader.time_values) == 0:
+        raise RuntimeError("zaman klasoru yok")
+    reader.set_active_time_value(reader.time_values[-1])
+    reader.enable_all_patch_arrays()
+    reader.cell_to_point_creation = True
+    data = reader.read()
+    mesh = data["internalMesh"]
+    bnd = data["boundary"] if "boundary" in data.keys() else None
+    bmin, bmax = np.array(a["bbox_min"]), np.array(a["bbox_max"])
+    ext = bmax - bmin
+    ext_flow = a["flow"] == "external"
+    if ext_flow:
+        fd = np.array(a["flow_dir"], float)
+        lo = bmin - ext * 0.6
+        hi = bmax + ext * np.where(np.abs(fd) > 0.5, 2.5, 0.6)
+        crop = [lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]]
+    else:
+        crop = None
+    out: dict = {}
+    fields = {"U": "U", "p": "p"}
+
+    # duvar / cisim yuzeyi (basinc renkli)
+    walls = []
+    if bnd is not None:
+        for nm in bnd.keys():
+            if nm.startswith(("wall", "body")) and bnd[nm] is not None and bnd[nm].n_cells:
+                walls.append(bnd[nm].extract_surface())
+    if walls:
+        surf = walls[0].merge(walls[1:]) if len(walls) > 1 else walls[0]
+        surf = surf.extract_surface()
+        pts, tris, vals = _poly_arrays(surf, {"p": "p"}, rho)
+        out.update({"wall_v": pts, "wall_f": tris, **{f"wall_{k}": v for k, v in vals.items()}})
+
+    # eksen kesitleri (merkezden)
+    center = (bmin + bmax) / 2 + np.array([1.37e-5, 2.11e-5, 1.73e-5])
+    for ax in range(3):
+        nrm = np.zeros(3)
+        nrm[ax] = 1
+        try:
+            sl = mesh.slice(normal=nrm, origin=center)
+            if crop is not None and sl.n_cells:
+                sl = sl.clip_box(crop, invert=False).extract_surface()
+            if sl.n_cells == 0:
+                continue
+            pts, tris, vals = _poly_arrays(sl, fields, rho)
+            out.update({f"s{ax}_v": pts, f"s{ax}_f": tris, **{f"s{ax}_{k}": v for k, v in vals.items()}})
+        except Exception:  # noqa: BLE001 - bir kesit basarisizsa digerleri devam eder
+            continue
+
+    # akim cizgileri
+    try:
+        rng = np.random.default_rng(1)
+        if ext_flow:
+            d = np.array(a["flow_dir"], float)
+            ax = int(np.argmax(np.abs(d)))
+            others = [i for i in range(3) if i != ax]
+            g = [np.linspace(bmin[i] - 0.25 * ext[i], bmax[i] + 0.25 * ext[i], 9) for i in others]
+            uu, vv = np.meshgrid(*g, indexing="ij")
+            seeds = np.zeros((uu.size, 3))
+            seeds[:, others[0]], seeds[:, others[1]] = uu.ravel(), vv.ravel()
+            seeds[:, ax] = (bmin[ax] - 0.5 * ext[ax]) if d[ax] > 0 else (bmax[ax] + 0.5 * ext[ax])
+        else:
+            seeds = []
+            inward = np.array(a.get("inlet_inward") or [0, 0, 0], float)
+            for nm, pinfo in a.get("ports", {}).items():
+                if not nm.startswith("inlet") or bnd is None or nm not in bnd.keys():
+                    continue
+                cc = np.asarray(bnd[nm].cell_centers().points)
+                pick = cc[rng.choice(len(cc), min(len(cc), 40), replace=False)]
+                c = np.array(pinfo["center"])
+                pick = c + (pick - c) * 0.92 + inward * 0.02 * pinfo["dh_m"]
+                seeds.append(pick)
+            # ic hacimden rastgele tohumlar (iki yonlu): carpma/ayrilma bolgelerinde kopan cizgileri tamamlar
+            cc = np.asarray(mesh.cell_centers().points)
+            seeds.append(cc[rng.choice(len(cc), min(len(cc), 80), replace=False)])
+            seeds = np.vstack(seeds)
+        if len(seeds):
+            sm = mesh.cell_data_to_point_data() if "U" not in mesh.point_data else mesh
+            if crop is not None:
+                sm = sm.clip_box(crop, invert=False)
+            st = sm.streamlines_from_source(pv.PolyData(seeds), vectors="U",
+                                            integration_direction="forward" if ext_flow else "both",
+                                            max_steps=3000, max_length=float(np.linalg.norm(ext)) * 6,
+                                            initial_step_length=0.2, step_unit="cl")
+            if st.n_points:
+                pts = np.asarray(st.points)
+                spd = np.linalg.norm(np.asarray(st.point_data["U"]), axis=1)
+                conn = np.asarray(st.lines)
+                diag = float(np.linalg.norm(ext))
+                try:  # izleyici alan disina adim atabilir: hacim disindaki noktalar cizgiyi keser
+                    ok_pt = np.asarray(sm.find_containing_cell(pts)) >= 0
+                except Exception:  # noqa: BLE001
+                    ok_pt = np.ones(len(pts), bool)
+                xyz, sp, i = [], [], 0
+                while i < len(conn):
+                    n = int(conn[i])
+                    ids = conn[i + 1:i + 1 + n]
+                    i += n + 1
+                    if n < 2:
+                        continue
+                    seg = pts[ids]
+                    # buyuk sicramalari (alan disina tasan / birlesik cizgi parcasi) kes
+                    jump = np.linalg.norm(np.diff(seg, axis=0), axis=1) > 0.04 * diag
+                    for part in np.split(np.arange(n), np.where(jump)[0] + 1):
+                        part = part[ok_pt[ids][part]]
+                        if len(part) < 3:
+                            continue
+                        xyz.append(seg[part] * 1000)
+                        sp.append(spd[ids][part])
+                        xyz.append(np.full((1, 3), np.nan))
+                        sp.append(np.full(1, np.nan))
+                if xyz:
+                    out["stream_v"] = np.vstack(xyz).astype(np.float32)
+                    out["stream_u"] = np.concatenate(sp).astype(np.float32)
+    except Exception:  # noqa: BLE001 - akim cizgisi istege bagli
+        pass
+
+    if not out:
+        raise RuntimeError("3B veri uretilemedi (yuzey/kesit bos)")
+    info = {"flow": a["flow"], "rho": rho, "units": "mm", "layers": sorted(k for k in out)}
+    dst = Path(a["out"])
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(dst, info=json.dumps(info), **out)
+    return {"path": str(dst), "keys": sorted(out)}
+
+
 # =============================================================================
 # HTML / JSON
 # =============================================================================
@@ -399,7 +571,9 @@ def build_summary(name: str, cfg, res, m: dict, warnings: list[str], plots: dict
             "turb": cfg.turb, "iters": cfg.iters, "cores": res.cores_used, "velocity_ms": cfg.vel,
             "inlet_dir": res.meta.get("inlet_dir_used"), "outlet_dir": res.meta.get("outlet_dirs_used"),
             "param_value": cfg.param_value, "mesh_levels": [res.plan["lmin"], res.plan["lmax"]],
-            "background_cells": res.plan["n"], "layers": res.mesh.get("layers")},
+            "background_cells": res.plan["n"], "layers": res.mesh.get("layers"),
+            "extract_fluid": getattr(cfg, "extract_fluid", "auto"),
+            "fluid_extracted": res.meta.get("fluid_extracted")},
         "metrics": {k: v for k, v in m.items() if k not in ("history", "residuals")},
         "mesh": {k: v for k, v in res.mesh.items() if k != "patch_faces"},
         "warnings": warnings, "slice_error": slice_err,
@@ -719,6 +893,9 @@ def _main() -> int:
     try:
         if a["cmd"] == "slice":
             emit_json(_slice_worker(a))
+            return 0
+        if a["cmd"] == "view3d":
+            emit_json(_view3d_worker(a))
             return 0
         emit_error("BAD_CMD", f"bilinmeyen komut {a['cmd']}")
         return 2

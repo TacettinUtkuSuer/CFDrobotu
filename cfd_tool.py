@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CFD_ENGINE ana CLI: run | opt | sweep | compare | clean
+"""CFD_ENGINE ana CLI: run | opt | sweep | compare | export3d | clean
 
 Ornekler:
   python cfd_tool.py run geometries/test_pipe_internal.step --vel 2
@@ -7,6 +7,9 @@ Ornekler:
   python cfd_tool.py run geometries/test_body_external.step --vel 10 --flow external
   python cfd_tool.py opt --script geometries/parametric_elbow.py --min 15,16 --max 60,24 --vel 2 --evals 12
   python cfd_tool.py sweep --script geometries/parametric_elbow.py --values "20,20;40,20" --vel 2
+  python cfd_tool.py run geometries/test_manifold_hollow.step --vel 2 --inlet-dir -x --outlet-dir +y,-y
+  python cfd_tool.py run geometries/test_pipe_internal.step --vel 2 --preview-out runs/_ui/onizleme.npz
+  python cfd_tool.py export3d test_pipe_internal
   python cfd_tool.py compare pipe_a pipe_b
   python cfd_tool.py clean --days 7
 """
@@ -57,6 +60,8 @@ def add_physics_args(p: argparse.ArgumentParser, quality_default: str) -> None:
     p.add_argument("--outlet-dir", help="Cikis yonleri (orn. +x veya +y,-y)")
     p.add_argument("--wait", type=float, default=0.0, help="Baska analiz calisiyorsa bu kadar sn bekle")
     p.add_argument("--force", action="store_true", help="Onbellegi yok say, yeniden coz")
+    p.add_argument("--extract-fluid", choices=["auto", "on", "off"], default="auto",
+                   help="Cidarli (ici bos) parcadan ic akiskan hacmini cikar (auto: delikli uc yuzey varsa)")
 
 
 def make_cfg(a, source: str, name: str | None, mode: str, param_value: str = "", keep_mesh: bool = True) -> C.RunConfig:
@@ -64,7 +69,7 @@ def make_cfg(a, source: str, name: str | None, mode: str, param_value: str = "",
                        nu=a.nu, scale=a.scale, force_scale=a.force_scale, quality=a.quality, turb=a.turb,
                        iters=a.iters, cores=a.cores, timeout=resolve_timeout(a), inlet_dir=a.inlet_dir,
                        outlet_dir=a.outlet_dir, name=name, keep_mesh=keep_mesh, param_value=param_value,
-                       mode=mode, force=a.force)
+                       mode=mode, force=a.force, extract_fluid=a.extract_fluid)
 
 
 def resolve_timeout(a) -> float:
@@ -85,6 +90,8 @@ def transparency_box(cfg: C.RunConfig, meta: dict, plan: dict, name: str, h: str
         ports = ", ".join(meta["patches"][:-1] if meta["patches"][-1] == "wall" else meta["patches"])
         dirs = f"{meta.get('inlet_dir_used', '?')} -> {meta.get('outlet_dirs_used', '?')}"
         geo = f"Dh {meta['dh_m'] * 1e3:.4g} mm | {ports} ({dirs})"
+        if meta.get("fluid_extracted"):
+            geo += " | cidarli parca -> akiskan hacmi cikarildi"
     cores = C.resolve_cores(cfg.cores)
     tc, tm, ts = (cfg.stage_timeout(s) for s in ("CAD", "MESH", "SOLVER"))
     lines = [
@@ -109,7 +116,8 @@ def check_openfoam() -> None:
 # =============================================================================
 # tek vaka (run / opt / sweep ortak)
 # =============================================================================
-def run_one(cfg: C.RunConfig, lock: C.RunLock, dry_run: bool = False, quiet_box: bool = False) -> dict | None:
+def run_one(cfg: C.RunConfig, lock: C.RunLock | None, dry_run: bool = False, quiet_box: bool = False,
+            preview_out: str | None = None) -> dict | None:
     """Tek vakayi uctan uca calistirir. Basarida summary sozlugu, basarisizlikta None doner (asla cokmez)."""
     name = C.safe_name(cfg.name or Path(cfg.source).stem)
     runs = C.runs_dir()
@@ -128,10 +136,15 @@ def run_one(cfg: C.RunConfig, lock: C.RunLock, dry_run: bool = False, quiet_box:
         if not dry_run:
             check_openfoam()
         t0 = time.time()
-        case, meta = C.prepare_case(cfg, echo, lock)
+        if dry_run:  # kilitsiz, ayri calisma klasoru: calisan analizle cakismaz
+            case, meta = C.prepare_case(cfg, echo, None, preview_file=preview_out, work_suffix="__dry")
+        else:
+            case, meta = C.prepare_case(cfg, echo, lock)
         plan = C.plan_mesh(meta, cfg)
         if not quiet_box or dry_run:
             echo(transparency_box(cfg, meta, plan, name, h, False))
+        for n in meta.get("notes", []):
+            echo(f"[INFO] {n}")
         for w in meta.get("warnings", []) + plan["warnings"]:
             echo(f"[WARN] {w}")
         if dry_run:
@@ -139,6 +152,8 @@ def run_one(cfg: C.RunConfig, lock: C.RunLock, dry_run: bool = False, quiet_box:
             shutil.rmtree(case, ignore_errors=True)
             echo(f"PREFLIGHT OK  ({time.time() - t0:.1f} sn) | kapali kati: evet | birim: uygun | "
                  f"locationInMesh: dogrulandi | yamalar: {', '.join(meta['patches'])} | OpenFOAM: {of}")
+            if preview_out:
+                echo(f"[OK] 3B onizleme verisi: {preview_out}")
             return {"preflight": True, "meta": meta}
         res = C.run_prepared(cfg, case, meta, echo)
         echo("  [REPORT] metrikler, saglik denetimleri, grafikler")
@@ -147,7 +162,11 @@ def run_one(cfg: C.RunConfig, lock: C.RunLock, dry_run: bool = False, quiet_box:
         plots = R.make_plots(m, cfg)
         slices, serr = R.slice_images(res.case_dir, meta, cfg, timeout=20)
         if serr:
-            echo(f"[WARN] 3B kesit atlandi: {serr}")
+            echo(f"[WARN] Kesit resimleri atlandi: {serr}")
+        dest.mkdir(parents=True, exist_ok=True)
+        verr = R.view3d_data(res.case_dir, meta, cfg, dest / "view3d.npz", timeout=90)
+        if verr:
+            echo(f"[WARN] Etkilesimli 3B sonuc verisi atlandi: {verr}")
         s = R.build_summary(name, cfg, res, m, warnings, plots, slices, serr, h)
         C.finalize_case(res, dest, keep_mesh=cfg.keep_mesh)
         (dest / "error.json").unlink(missing_ok=True)
@@ -177,7 +196,7 @@ def _record_failure(name, cfg, h, err: CFDError, dest: Path, dry_run: bool) -> N
     digest = R.error_digest(err, name)
     echo(digest)
     if dry_run:
-        shutil.rmtree(WORK_ROOT / name, ignore_errors=True)
+        shutil.rmtree(WORK_ROOT / f"{name}__dry", ignore_errors=True)
         return
     try:
         C.save_failure_logs(name, dest)
@@ -212,9 +231,12 @@ def print_result(s: dict, dt: float) -> None:
 # komutlar
 # =============================================================================
 def cmd_run(a) -> int:
+    cfg = make_cfg(a, a.source, a.name, "run", keep_mesh=True)
+    if a.dry_run or a.preview_out:
+        s = run_one(cfg, None, dry_run=True, preview_out=a.preview_out)
+        return 0 if s else 1
     with C.RunLock(wait_s=a.wait) as lock:
-        cfg = make_cfg(a, a.source, a.name, "run", keep_mesh=True)
-        s = run_one(cfg, lock, dry_run=a.dry_run)
+        s = run_one(cfg, lock)
     return 0 if s else 1
 
 
@@ -440,6 +462,31 @@ def cmd_clean(a) -> int:
     return 0
 
 
+def cmd_export3d(a) -> int:
+    """Etkilesimli 3B sahneyi tek dosya, cevrimdisi HTML olarak yazar (paylasim icin)."""
+    from core.view3d import export_html
+    p = Path(a.target)
+    if p.suffix == ".npz":
+        npz = p
+    else:
+        d = p if p.is_dir() else C.runs_dir() / C.safe_name(p.name)
+        npz = d / "view3d.npz"
+    if not npz.exists():
+        echo(R.error_digest(CFDError("EXPORT", f"3B veri yok: {npz}", code="NO_VIEW3D",
+                                     hint="Vakayi bu surumle yeniden cozun (--force) veya .npz yolu verin."), str(a.target)))
+        return 1
+    import numpy as np
+    with np.load(str(npz)) as d:
+        is_preview = "lab" in d.files
+    fields = ["geo"] if is_preview else (["U", "p"] if a.field == "all" else [a.field])
+    for fld in fields:
+        out = Path(a.out) if a.out and len(fields) == 1 else npz.with_name(f"{npz.stem}_{fld}.html")
+        export_html(npz, out, field="U" if fld == "geo" else fld)
+        shown = out.resolve().relative_to(ROOT) if out.resolve().is_relative_to(ROOT) else out
+        echo(f"[OK] 3B HTML (cevrimdisi): {shown}")
+    return 0
+
+
 def _du(p: Path) -> int:
     if p.is_file():
         return p.stat().st_size
@@ -456,6 +503,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_physics_args(p, "medium")
     p.add_argument("--name", help="Vaka adi (varsayilan: dosya adi)")
     p.add_argument("--dry-run", action="store_true", help="Yalnizca on ucus dogrulamasi (PREFLIGHT)")
+    p.add_argument("--preview-out", help="On ucus + 3B onizleme verisini (.npz) bu dosyaya yaz (--dry-run icerir)")
 
     for nm, hlp in (("opt", "Gurultu korumali hibrit optimizasyon"), ("sweep", "Parametre taramasi")):
         p = sub.add_parser(nm, help=hlp)
@@ -475,6 +523,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("compare", help="Tasarim kiyaslama")
     p.add_argument("cases", nargs="+", help="runs/ altindaki vaka adlari veya klasorleri")
     p.add_argument("--out", help="Cikti HTML (varsayilan runs/comparison_report.html)")
+
+    p = sub.add_parser("export3d", help="Etkilesimli 3B sahneyi cevrimdisi HTML'e aktar")
+    p.add_argument("target", help="runs/ altindaki vaka adi/klasoru veya .npz (sonuc ya da onizleme)")
+    p.add_argument("--field", choices=["U", "p", "all"], default="all", help="Renk alani")
+    p.add_argument("--out", help="Cikti HTML (tek alan icin)")
 
     p = sub.add_parser("clean", help="Disk ve onbellek temizligi")
     p.add_argument("--days", type=float, default=7, help="Bu gunden eski vakalarin agir klasorlerini sil")
@@ -513,7 +566,7 @@ def main(argv=None) -> int:
         C.sweep_orphans()
     try:
         return {"run": cmd_run, "opt": cmd_opt, "sweep": cmd_sweep, "compare": cmd_compare,
-                "clean": cmd_clean}[args.cmd](args)
+                "export3d": cmd_export3d, "clean": cmd_clean}[args.cmd](args)
     except CFDError as err:
         echo(R.error_digest(err, getattr(args, "name", None) or "-"))
         return 1

@@ -8,10 +8,16 @@ cfd.bat run <dosya.step|klasor> --vel <m/s> [--flow internal|external] [--flow-d
         [--rho R] [--nu NU] [--scale 0.001] [--force-scale] [--quality fast|medium|fine]
         [--turb kOmegaSST|kEpsilon|laminar] [--iter 500] [--cores auto] [--timeout 300]
         [--inlet-dir -x] [--outlet-dir +x|+y,-y] [--name ad] [--dry-run] [--force] [--wait sn]
+        [--extract-fluid auto|on|off] [--preview-out onizleme.npz]
 ```
 - `--dry-run`: ~2 sn on kontrol (kapali kati, birim, yamalar, locationInMesh, OpenFOAM) -> `PREFLIGHT OK`.
 - Ayni geometri + ayni parametre daha once `OK` cozulduyse sonuc onbellekten gelir (`--force` ezer).
 - Klasor girdisi: `inlet.stl`, `outlet.stl` (veya `outlet_1.stl`...), `wall.stl` (ortak kenarli, kapali).
+- `--extract-fluid` (yalnizca STEP + ic akis): `auto` (varsayilan) delikli duzlemsel uc yuzeyi olan cidarli parcada
+  agizlari tapalayip ic boslugu akiskan hacmi yapar; akiskan hacmi STEP'lerinde hicbir sey degistirmez.
+  `on` zorlar (agiz/bosluk yoksa NO_OPENING / NO_CAVITY), `off` kapatir.
+- `--preview-out X.npz`: kilitsiz on kontrol + 3B onizleme verisi (calisan analizi beklemez).
+- Her basarili kosum `runs/<vaka>/view3d.npz` yazar (duvar basinci, 3 merkez kesit, akim cizgileri).
 
 ## opt — hibrit optimizasyon (varsayilan kalite: fast)
 ```
@@ -34,6 +40,13 @@ cfd.bat sweep --script geometries/x.py --values "10,5;20,10" --vel 2      (coklu
 
 ## compare — kiyaslama (ag silinmis olsa bile summary.json'dan)
 `cfd.bat compare vaka_a vaka_b [vaka_c ...]` -> `runs/comparison_report.html`
+
+## export3d — etkilesimli 3B HTML (cevrimdisi, paylasilabilir)
+```
+cfd.bat export3d <vaka>                 -> runs/<vaka>/view3d_U.html ve view3d_p.html
+cfd.bat export3d <vaka> --field p --out sunum.html
+cfd.bat export3d runs/_ui/onizleme.npz  -> geometri onizleme HTML
+```
 
 ## clean — disk
 `cfd.bat clean [--days 7] [--temp-only] [--purge-failed]`  (report.html ve summary.json'a dokunmaz)
