@@ -12,3 +12,4 @@ pyvista==0.49.3
 vtk==9.7.2
 streamlit==1.68.0
 psutil==7.2.2
+plotly==6.5.2

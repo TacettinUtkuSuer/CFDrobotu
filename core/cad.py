@@ -26,11 +26,17 @@ UNIT_MIN_M, UNIT_MAX_M = 0.001, 50.0
 def prepare_geometry(source: str, out_dir: str, flow: str = "internal", scale: float = 0.001,
                      force_scale: bool = False, inlet_dir: str | None = None,
                      outlet_dirs: str | None = None, flow_dir: str = "+x",
-                     timeout: float = 30.0) -> dict:
-    """STEP/STL/klasor -> constant/triSurface/domain.stl + meta sozlugu (izole alt surec)."""
+                     timeout: float = 30.0, extract_fluid: str = "auto",
+                     preview_file: str | None = None) -> dict:
+    """STEP/STL/klasor -> constant/triSurface/domain.stl + meta sozlugu (izole alt surec).
+
+    extract_fluid: auto | on | off  (cidarli parcadan ic akiskan hacmi cikarma, yalnizca STEP + ic akis)
+    preview_file : verilirse 3B onizleme verisi (.npz) buraya yazilir.
+    """
     args = {"cmd": "prepare", "source": str(source), "out_dir": str(out_dir), "flow": flow,
             "scale": scale, "force_scale": force_scale, "inlet_dir": inlet_dir,
-            "outlet_dirs": outlet_dirs, "flow_dir": flow_dir}
+            "outlet_dirs": outlet_dirs, "flow_dir": flow_dir, "extract_fluid": extract_fluid,
+            "preview_file": str(preview_file) if preview_file else None}
     return call_python_module("core.cad", args, timeout=timeout, stage="CAD")
 
 
@@ -58,19 +64,9 @@ def _parse_dir(d: str) -> tuple:
 
 
 # ---------------------------------------------------------------------------- yukleme
-def _mesh_step(path: Path):
-    """STEP'i tek seferde (ortak kenar dugumlerini koruyarak) uclgenler.
-
-    BRepMesh_IncrementalMesh tum katiya uygulandiginda her kenar bir kez ayriklastirilir;
-    komsu yuzeyler ayni kenar dugumlerini paylasir -> T-junction sizintisi olmaz.
-    Donus: (vertices[N,3], faces[M,3], face_id[M], face_info list, solid)
-    """
-    import numpy as np
-    from build123d import GeomType, Solid, import_step
-    from OCP.BRep import BRep_Tool
-    from OCP.BRepMesh import BRepMesh_IncrementalMesh
-    from OCP.TopAbs import TopAbs_REVERSED
-    from OCP.TopLoc import TopLoc_Location
+def _load_step_solid(path: Path):
+    """STEP -> tek kapali Solid (coklu katilar birlestirilir)."""
+    from build123d import Solid, import_step
 
     shape = import_step(str(path))
     solids = shape.solids() if hasattr(shape, "solids") else [shape]
@@ -91,6 +87,76 @@ def _mesh_step(path: Path):
         solid = Solid(solid.wrapped)
     if solid.volume <= 0:
         raise _Fail("NOT_SOLID", "Kati hacmi sifir/negatif.", "STEP dosyasini kapali kati olarak yeniden disa aktarin.")
+    return solid
+
+
+def _extract_fluid(solid, mode: str):
+    """Cidarli (ici bos) parcadan ic akiskan hacmini cikarir.
+
+    Yontem: deligi olan (ic teli bulunan) her duzlemsel uc yuzey, dis siniri boyunca disari dogru ince bir
+    tapa ile kapatilir. Tapali parca icinde kapali bir bosluk kalir; buyuk kutu - tapali parca isleminden
+    kutu sinirina degmeyen en buyuk parca akiskan hacmidir. Agiz yuzeyleri orijinal uc duzlemlerinde kalir.
+    Donus: (solid, bilgi | None). mode=auto iken uygun agiz/bosluk yoksa parcaya dokunulmaz.
+    """
+    from build123d import Face, GeomType, Plane, Solid
+
+    if mode == "off":
+        return solid, None
+    bb = solid.bounding_box()
+    diag = float(bb.diagonal)
+    plugs = []
+    for f in solid.faces():
+        if f.geom_type != GeomType.PLANE or not f.inner_wires():
+            continue
+        n = f.normal_at(f.center())
+        plugs.append(Solid.extrude(Face(f.outer_wire()), n * (0.02 * diag)))
+    if not plugs:
+        if mode == "on":
+            raise _Fail("NO_OPENING", "--extract-fluid on: delikli duzlemsel uc yuzey (boru agzi) bulunamadi.",
+                        "Parca zaten akiskan hacmiyse --extract-fluid off kullanin; agizlar duz kesilmis olmali.")
+        return solid, None
+    try:
+        capped = solid.fuse(*plugs).clean()
+        m = 0.1 * diag
+        lo = (bb.min.X - m, bb.min.Y - m, bb.min.Z - m)
+        box = Solid.make_box(bb.size.X + 2 * m, bb.size.Y + 2 * m, bb.size.Z + 2 * m, Plane(lo))
+        pieces = (box - capped).solids()
+    except Exception as e:  # noqa: BLE001 - OCC Boolean hatasi -> anlasilir hata
+        if mode == "on":
+            raise _Fail("EXTRACT_FAIL", f"Akiskan hacmi Boolean islemi basarisiz: {type(e).__name__}",
+                        "CAD'de akiskan hacmini (cavity/fluid volume) kendiniz cikarip yukleyin.") from e
+        return solid, None
+    tol = 0.02 * diag
+    cav = [p for p in pieces
+           if p.volume > 0 and all(getattr(p.bounding_box().min, ax) > getattr(bb.min, ax) - tol and
+                                   getattr(p.bounding_box().max, ax) < getattr(bb.max, ax) + tol for ax in "XYZ")]
+    if not cav:
+        if mode == "on":
+            raise _Fail("NO_CAVITY", "Agizlar kapatildi ama kapali ic bosluk olusmadi.",
+                        "Tum agizlar duzlemsel ve delikli olmali; parcada baska acik delik olabilir.")
+        return solid, None
+    cav.sort(key=lambda p: p.volume, reverse=True)
+    fluid = cav[0]
+    if not isinstance(fluid, Solid):
+        fluid = Solid(fluid.wrapped)
+    info = {"openings": len(plugs), "cavities": len(cav), "part_volume": float(solid.volume),
+            "fluid_volume": float(fluid.volume)}
+    return fluid, info
+
+
+def _triangulate(solid):
+    """Katiyi tek seferde (ortak kenar dugumlerini koruyarak) uclgenler.
+
+    BRepMesh_IncrementalMesh tum katiya uygulandiginda her kenar bir kez ayriklastirilir;
+    komsu yuzeyler ayni kenar dugumlerini paylasir -> T-junction sizintisi olmaz.
+    Donus: (vertices[N,3], faces[M,3], face_id[M], face_info list)
+    """
+    import numpy as np
+    from build123d import GeomType
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.TopAbs import TopAbs_REVERSED
+    from OCP.TopLoc import TopLoc_Location
 
     bb = solid.bounding_box()
     diag = float(np.linalg.norm([bb.size.X, bb.size.Y, bb.size.Z]))
@@ -117,7 +183,27 @@ def _mesh_step(path: Path):
             fid.append(i)
         offset += n_nodes
         info.append({"planar": face.geom_type == GeomType.PLANE})
-    return np.array(verts, float), np.array(faces, np.int64), np.array(fid, np.int64), info, solid
+    return np.array(verts, float), np.array(faces, np.int64), np.array(fid, np.int64), info
+
+
+PREVIEW_MAX_TRI = 250_000
+
+
+def _write_preview(path: str, V, F, labels, names: list[str], meta: dict, ghost=None) -> None:
+    """UI 3B onizlemesi icin kompakt veri: dugumler [mm], uclgenler, yama indeksi, (ops.) parca kabugu."""
+    import numpy as np
+    F = np.asarray(F)
+    lab = np.array([names.index(x) for x in labels], np.int16)
+    if len(F) > PREVIEW_MAX_TRI:
+        keep = np.random.default_rng(0).choice(len(F), PREVIEW_MAX_TRI, replace=False)
+        F, lab = F[keep], lab[keep]
+    extra = {}
+    if ghost is not None:
+        gv, gf = ghost
+        extra = {"ghost_v": (np.asarray(gv) * 1000).astype(np.float32), "ghost_f": np.asarray(gf, np.int32)}
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(path, v=(np.asarray(V) * 1000).astype(np.float32), f=F.astype(np.int32), lab=lab,
+                        names=np.array(names), meta=json.dumps(meta), **extra)
 
 
 def _load_stl_dir(folder: Path):
@@ -248,13 +334,30 @@ def _prepare(a: dict) -> dict:
         raise _Fail("NO_INPUT", f"Girdi bulunamadi: {src}", "Yolu kontrol edin (Docker icinde /workspace'e gore).")
 
     solid = None
+    xmode = (a.get("extract_fluid") or "auto").lower()
+    xinfo, ghost = None, None
+    if xmode not in ("auto", "on", "off"):
+        raise _Fail("BAD_OPTION", f"Gecersiz --extract-fluid: {xmode}", "auto, on veya off verin.")
+    if xmode == "on" and (flow != "internal" or src.suffix.lower() not in (".step", ".stp")):
+        raise _Fail("BAD_OPTION", "--extract-fluid on yalnizca ic akis (--flow internal) ve STEP girdisiyle calisir.",
+                    "STL/klasor girdisinde akiskan hacmini CAD'de cikarip yukleyin.")
     if src.is_dir():
         v, f, labels = _load_stl_dir(src)
         v = v * scale
         mode = "stl_dir"
         fid = None
     elif src.suffix.lower() in (".step", ".stp"):
-        v, f, fid, finfo, solid = _mesh_step(src)
+        solid = _load_step_solid(src)
+        if flow == "internal":
+            part = solid
+            solid, xinfo = _extract_fluid(solid, xmode)
+            if xinfo:
+                xinfo["part_volume"] *= scale ** 3
+                xinfo["fluid_volume"] *= scale ** 3
+                if a.get("preview_file"):
+                    gv, gf, _, _ = _triangulate(part)
+                    ghost = (gv * scale, gf)
+        v, f, fid, finfo = _triangulate(solid)
         v = v * scale
         labels = None
         mode = "step"
@@ -310,7 +413,12 @@ def _prepare(a: dict) -> dict:
     meta: dict = {"flow": flow, "mode": mode, "scale": scale, "volume_m3": vol,
                   "surface_area_m2": float(mesh.area), "bbox_min": mesh.bounds[0].tolist(),
                   "bbox_max": mesh.bounds[1].tolist(), "longest_edge_m": longest,
-                  "n_triangles": int(len(F)), "surface_file": "domain.stl", "surface_name": "domain"}
+                  "n_triangles": int(len(F)), "surface_file": "domain.stl", "surface_name": "domain",
+                  "fluid_extracted": xinfo}
+    if xinfo:
+        meta["notes"] = [f"FLUID_EXTRACTED: cidarli parca algilandi; {xinfo['openings']} agiz kapatildi, akiskan hacmi "
+                        f"{xinfo['fluid_volume'] * 1e6:.4g} cm3 cikarildi (parca {xinfo['part_volume'] * 1e6:.4g} cm3). "
+                        "Istemiyorsaniz --extract-fluid off."]
 
     # ---------------------------------------------------------------- dis akis
     if flow == "external":
@@ -331,6 +439,8 @@ def _prepare(a: dict) -> dict:
                      "char_min_m": float(sorted(ext)[0]), "body_center": center.tolist()})
         _write_ascii_stl(out / "domain.stl", V, F, labels, ["body"])
         meta["warnings"] = warnings
+        if a.get("preview_file"):
+            _write_preview(a["preview_file"], V, F, labels, ["body"], meta)
         return meta
 
     # ---------------------------------------------------------------- ic akis: port secimi
@@ -430,7 +540,8 @@ def _prepare(a: dict) -> dict:
         warnings.append("Giris yuzey normali ters cikti; hiz vektoru ic test ile duzeltildi.")
     else:
         raise _Fail("INLET_DIR_FAIL", "Giris merkezinden iceri adim akiskan hacminde degil.",
-                    "Giris yuzeyi kapali kati uzerinde olmali; STEP'in akiskan hacmi oldugunu kontrol edin.")
+                    "STEP akiskan hacmi olmali. Cidarli (ici bos) parca ise --extract-fluid on deneyin "
+                    "veya CAD'de ic hacmi (cavity) cikarip yukleyin.")
 
     # ---------------------------------------------------------------- locationInMesh
     dh_min = min(p["dh_m"] for p in ports.values())
@@ -460,6 +571,8 @@ def _prepare(a: dict) -> dict:
                  "dh_m": float(dh0), "dh_min_m": float(dh_min), "location_in_mesh": loc.tolist()})
     _write_ascii_stl(out / "domain.stl", V, F, labels, names)
     meta["warnings"] = warnings
+    if a.get("preview_file"):
+        _write_preview(a["preview_file"], V, F, labels, names, meta, ghost)
     return meta
 
 

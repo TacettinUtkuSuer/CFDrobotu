@@ -10,13 +10,19 @@ Bu kılavuz, aracı her gün kullanan tasarım mühendisi içindir. Kurulum içi
 
 | | İç akış (`--flow internal`, varsayılan) | Dış akış (`--flow external`) |
 |---|---|---|
-| STEP neyi temsil eder? | **Akışkan hacmini**: borunun/kanalın *içi* dolu katı | **Katı cismi**: aracın, kanadın, gövdenin kendisi |
+| STEP neyi temsil eder? | **Akışkan hacmini** (borunun içi dolu katı) **veya cidarlı gerçek parçayı** (iç hacim otomatik çıkarılır) | **Katı cismi**: aracın, kanadın, gövdenin kendisi |
 | Et kalınlığı | **Çizmeyin** | Gerekmez |
 | Tünel | Yok | **Çizmeyin**: araç `blockMesh` ile önde 3L, arkada 8L, yanlarda 3L tünel kurar |
 | Ana metrik | ΔP<sub>total</sub> [Pa], debi dağılımı | C<sub>d</sub>, F<sub>d</sub> [N] |
 
-> **Akışkan hacmi nasıl çıkarılır?** SolidWorks/Inventor/Fusion'da boru içini dolduran bir katı oluşturun
-> (ör. "Cavity", "Combine – Subtract" veya iç yüzeylerden "Knit + Solid"). Ağızları düz bir yüzeyle kapatın.
+> **Cidarlı (içi boş) parça doğrudan yüklenebilir.** Araç, delikli düzlemsel uç yüzeyleri (boru ağızlarını) bulur,
+> bunları dışarıdan ince bir tapa ile kapatır ve kalan kapalı boşluğu akışkan hacmi olarak alır
+> (`--extract-fluid auto`, varsayılan). Şeffaflık kutusunda `cidarli parca -> akiskan hacmi cikarildi`, ayrıca
+> `[INFO] FLUID_EXTRACTED` satırında parça ve akışkan hacimleri görünür. Davranışı değiştirmek için:
+> `--extract-fluid on` (zorla) / `off` (STEP zaten akışkan hacmi). Koşul: ağızlar düz kesilmiş olmalı (flanşlı ağız olur;
+> eğik/kıvrık kesilmiş ağız olmaz). Olmuyorsa iç hacmi CAD'de çıkarın ("Cavity", "Combine – Subtract").
+>
+> Deneme geometrisi: `geometries/test_manifold_hollow.step` (cidarlı T-manifold).
 
 ### 1.2 Ağızlar (giriş / çıkış)
 
@@ -55,12 +61,19 @@ OpenFOAM metre ile çalışır. Varsayılan `--scale 0.001`, yani CAD'in **mm** 
 
 1. `baslat.bat`'a çift tıklayın. Motor başlar ve sekmesiz bir uygulama penceresi açılır.
 2. **1. Analiz (Run):** `geometries/` içinden dosya seçin veya STEP yükleyin; hız, akış tipi ve kaliteyi seçin.
+   - **🧊 3B Önizleme** modeli döndürülebilir 3B olarak gösterir: giriş yeşil, çıkışlar kırmızı/turuncu, duvar yarı saydam,
+     akış yönü oklarla; cidarlı parçada orijinal gövde de soluk gösterilir. Üstte boyut, hacim, Dh/Aref; altta
+     ağız tablosu (Dh, alan, merkez, normal). Dosya yükleyince önizleme kendiliğinden açılır. Çalışan analizi beklemez.
    - **On kontrol (dry-run)** yaklaşık 2 saniye sürer ve hataları ağ kurmadan bulur.
    - **Analizi Baslat** ile koşum başlar. Alttaki **Canlı çıktı** panelinde son 80 satır akar; tarayıcı donmaz.
    - **Analizi Durdur** ile çalışan analiz, `mpirun`/`snappyHexMesh` dahil tüm alt süreçleriyle anında kesilir.
-3. **2. Optimizasyon & Tarama:** `geometries/*.py` betiğini seçip `opt` (min/max/bütçe) veya `sweep` (değer listesi) çalıştırın.
-4. **3. Kıyaslama:** İki veya daha fazla vakayı seçip yan yana metrik ve kesit görselleri alın.
-5. **4. Arşiv:** `results.csv` tablosunu filtreleyin; herhangi bir vakanın raporunu açın.
+3. **2. 3B Sonuç:** Biten her vakanın etkileşimli 3B sahnesi: renk alanı |U| veya p; katmanlar duvar/cisim yüzeyi
+   (p seçiliyken duvar basınç dağılımı), X/Y/Z merkez kesitleri ve hıza göre renkli akım çizgileri; duvar saydamlığı ve
+   renk kırpma sürgüleri. **Paylaşılabilir HTML hazırla** ile internetsiz her tarayıcıda açılan tek dosya üretilir.
+   Canlı çıktıdaki **Raporu göster** düğmesi de 3B sahneyi raporun üstünde açar.
+4. **3. Optimizasyon & Tarama:** `geometries/*.py` betiğini seçip `opt` (min/max/bütçe) veya `sweep` (değer listesi) çalıştırın.
+5. **4. Kıyaslama:** İki veya daha fazla vakayı seçip yan yana metrik ve kesit görselleri alın.
+6. **5. Arşiv:** `results.csv` tablosunu filtreleyin; herhangi bir vakanın raporunu (ve isterseniz 3B sahnesini) açın.
 6. Kenar çubuğundaki **Geçici Dosyaları Temizle** sahipsiz `/tmp` kalıntılarını siler.
    **Eski ağı sil** ise belirtilen günden eski ağır klasörleri siler; raporlar korunur.
 
@@ -87,6 +100,14 @@ ayar bir bayrakla değiştirilebilir.
 ```bash
 cfd.bat run geometries/test_manifold_2outlet.step --vel 2 --inlet-dir -x --outlet-dir +y,-y
 ```
+
+### 3.2b Cidarlı (içi boş) parça
+
+```bash
+cfd.bat run geometries/test_manifold_hollow.step --vel 2 --inlet-dir -x --outlet-dir +y,-y
+```
+
+İç hacim otomatik çıkarılır; sonuç `test_manifold_2outlet` (akışkan hacmi modeli) ile aynıdır.
 
 ### 3.3 Dış akış (sürükleme)
 
@@ -128,6 +149,22 @@ cfd.bat sweep --script geometries/parametric_elbow.py --values "15,20;30,20;60,2
 ```bash
 cfd.bat compare elbow_sweep_s01_15_20 elbow_sweep_s03_60_20
 ```
+
+### 3.6b 3B görünüm ve paylaşım
+
+```bash
+cfd.bat run geometries/test_manifold_hollow.step --vel 2 --inlet-dir -x --outlet-dir +y,-y --preview-out runs/_ui/onizleme.npz
+```
+```bash
+cfd.bat export3d runs/_ui/onizleme.npz
+```
+```bash
+cfd.bat export3d test_manifold_hollow
+```
+
+İlk komut analiz yapmadan geometriyi hazırlar ve önizleme verisini yazar. `export3d` bu veriyi veya bir vakanın
+`view3d.npz` sonucunu, plotly.js gömülü tek dosya HTML'e çevirir (`view3d_U.html`, `view3d_p.html`, ~5 MB).
+İnternet gerekmez; e-postayla paylaşılabilir.
 
 ### 3.7 Temizlik
 
@@ -230,7 +267,8 @@ FIX_HINT  : Geometri kapali degil veya locationInMesh hacim disinda; CAD'i kontr
 | `NOT_WATERTIGHT`, `NOT_SOLID`, `MULTI_SOLID` | CAD | Açık yüzey / ayrık gövdeler | CAD'de kapatın ve birleştirin |
 | `PORT_NOT_FOUND` | CAD | Verilen yönde düz ağız yok | FIX_HINT'te listelenen yönlerden seçin |
 | `PORT_CONFLICT` | CAD | Giriş ve çıkış aynı yüzey | Farklı yönler verin |
-| `INLET_DIR_FAIL`, `LOCATION_FAIL` | CAD | Model akışkan hacmi değil / çok ince | STEP'in iç hacim olduğunu kontrol edin |
+| `INLET_DIR_FAIL`, `LOCATION_FAIL` | CAD | Model akışkan hacmi değil / çok ince | Cidarlı parçaysa `--extract-fluid on`; değilse STEP'in iç hacim olduğunu kontrol edin |
+| `NO_OPENING`, `NO_CAVITY`, `EXTRACT_FAIL` | CAD | `--extract-fluid on`: düz delikli ağız / kapalı boşluk yok | Ağızları düz kesin veya iç hacmi CAD'de çıkarın |
 | `CAD_EXCEPTION` | CAD | Parametrik betik hatası (`ValueError` dahil) | LAST_LINES'taki Python hatasını düzeltin |
 | `MESH_LEAK` | MESH | Yüzey sızdırıyor | CAD'deki boşlukları kapatın |
 | `PATCH_MISSING` | MESH | Ağız ağda kayboldu (çok küçük) | `--quality fine` veya ağzı büyütün |
