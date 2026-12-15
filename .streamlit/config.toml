@@ -1,0 +1,15 @@
+# Cevrimdisi / kurumsal ag: dis sunuculara telemetri gonderilmez.
+[browser]
+gatherUsageStats = false
+
+[server]
+headless = true
+port = 8501
+address = "0.0.0.0"
+fileWatcherType = "none"
+
+[client]
+toolbarMode = "minimal"
+
+[theme]
+primaryColor = "#1f6feb"
