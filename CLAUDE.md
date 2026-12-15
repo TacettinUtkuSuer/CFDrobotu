@@ -41,5 +41,5 @@ Her `CODE` gorevinde:
 | 1A | Docker altyapisi, master_template, test geometrileri | TAMAM |
 | 1B | core/cad.py, core/cfd.py, cfd_tool run/clean | TAMAM |
 | 2  | core/report.py, 5 saglik uyarisi, SHA256 onbellek | TAMAM |
-| 3  | opt (LHS + bounded/Powell), sweep, compare, parametric_elbow.py | DEVAM |
-| 4  | app.py, baslat.bat, ROUTER.md + docs/, README.md, USAGE.md | BEKLIYOR |
+| 3  | opt (LHS + bounded/Powell), sweep, compare, parametric_elbow.py | TAMAM |
+| 4  | app.py, baslat.bat, ROUTER.md + docs/, README.md, USAGE.md | TAMAM |
