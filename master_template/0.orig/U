@@ -1,0 +1,42 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| CFD_ENGINE master_template - OpenFOAM ESI v2406                            |
+| setup_tool.py uretir; yer tutucu alanlari core/cfd.py doldurur           |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       volVectorField;
+    location    "0";
+    object      U;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+dimensions      [0 1 -1 0 0 0 0];
+
+internalField   uniform {{U_INIT}};
+
+boundaryField
+{
+    "inlet.*"
+    {
+        type            fixedValue;
+        value           uniform {{U_INLET}};
+    }
+    "outlet.*"
+    {
+        type            inletOutlet;
+        inletValue      uniform (0 0 0);
+        value           uniform {{U_INIT}};
+    }
+    "(wall|body).*"
+    {
+        type            noSlip;
+    }
+    "(tunnel|background).*"
+    {
+        type            slip;
+    }
+}
+
+// ************************************************************************* //

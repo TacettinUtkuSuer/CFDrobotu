@@ -1,0 +1,139 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| CFD_ENGINE master_template - OpenFOAM ESI v2406                            |
+| setup_tool.py uretir; yer tutucu alanlari core/cfd.py doldurur           |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    location    "system";
+    object      snappyHexMeshDict;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+castellatedMesh true;
+snap            true;
+addLayers       {{ADD_LAYERS}};
+
+geometry
+{
+    {{SURFACE_FILE}}
+    {
+        type    triSurfaceMesh;
+        name    {{SURFACE_NAME}};
+        regions
+        {
+{{GEOMETRY_REGIONS}}
+        }
+    }
+{{EXTRA_GEOMETRY}}
+}
+
+castellatedMeshControls
+{
+    maxLocalCells       {{MAX_LOCAL_CELLS}};
+    maxGlobalCells      {{MAX_GLOBAL_CELLS}};
+    minRefinementCells  10;
+    maxLoadUnbalance    0.10;
+    nCellsBetweenLevels 3;
+
+    features
+    (
+        {
+            file    "{{FEATURE_FILE}}";
+            level   {{FEATURE_LEVEL}};
+        }
+    );
+
+    refinementSurfaces
+    {
+        {{SURFACE_NAME}}
+        {
+            level   ({{SURF_MIN}} {{SURF_MAX}});
+            regions
+            {
+{{SURFACE_REGIONS}}
+            }
+        }
+    }
+
+    resolveFeatureAngle 30;
+
+    refinementRegions
+    {
+{{REFINEMENT_REGIONS}}
+    }
+
+    locationInMesh {{LOCATION_IN_MESH}};
+    allowFreeStandingZoneFaces true;
+}
+
+snapControls
+{
+    nSmoothPatch            3;
+    tolerance               2.0;
+    nSolveIter              50;
+    nRelaxIter              5;
+    nFeatureSnapIter        10;
+    implicitFeatureSnap     false;
+    explicitFeatureSnap     true;
+    multiRegionFeatureSnap  true;
+}
+
+addLayersControls
+{
+    relativeSizes           true;
+    layers
+    {
+        "(wall|body).*"
+        {
+            nSurfaceLayers  3;
+        }
+    }
+    expansionRatio          1.2;
+    finalLayerThickness     0.4;
+    minThickness            0.1;
+    nGrow                   0;
+    featureAngle            130;
+    slipFeatureAngle        30;
+    nRelaxIter              3;
+    nSmoothSurfaceNormals   1;
+    nSmoothNormals          3;
+    nSmoothThickness        10;
+    maxFaceThicknessRatio   0.5;
+    maxThicknessToMedialRatio 0.3;
+    minMedialAxisAngle      90;
+    nBufferCellsNoExtrude   0;
+    nLayerIter              50;
+}
+
+meshQualityControls
+{
+    maxNonOrtho         65;
+    maxBoundarySkewness 20;
+    maxInternalSkewness 4;
+    maxConcave          80;
+    minVol              1e-13;
+    minTetQuality       1e-15;
+    minArea             -1;
+    minTwist            0.02;
+    minDeterminant      0.001;
+    minFaceWeight       0.05;
+    minVolRatio         0.01;
+    minTriangleTwist    -1;
+    nSmoothScale        4;
+    errorReduction      0.75;
+    relaxed
+    {
+        maxNonOrtho     75;
+    }
+}
+
+writeFlags
+(
+);
+
+mergeTolerance 1e-6;
+
+// ************************************************************************* //

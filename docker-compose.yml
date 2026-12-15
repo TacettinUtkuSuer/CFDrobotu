@@ -1,0 +1,12 @@
+services:
+  cfd:
+    build: .
+    image: cfd_engine:2406
+    container_name: cfd_engine
+    init: true            # zombi mpirun/simpleFoam sureclerini toplar
+    shm_size: "2gb"       # MPI paylasimli bellek
+    ports:
+      - "8501:8501"
+    volumes:
+      - .:/workspace      # canli kod: motor sabit, kod yerel klasorde
+    restart: unless-stopped
