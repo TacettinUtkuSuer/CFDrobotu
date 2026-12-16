@@ -99,6 +99,8 @@ class RunConfig:
     inlet_table: str = ""              # "t:f,..." | "puls:A,f" | "rampa:t"
     porous: str = ""                   # "box=...;d=..;f=.." | "box=...;dp=Pa@m/s,..;len=mm"
     fan_curve: str = ""                # "Q:dp,..." (L/dk : Pa)
+    init_from: str = ""                # başlangıç alanı: önceki vakanın son çözümü (mapFields)
+    resume: bool = False               # kaldığı yerden devam: aynı ağ + son zaman klasörü (imzaya girmez)
 
     def resolved_rho(self) -> float:
         if self.rho is not None:
@@ -207,12 +209,12 @@ HASH_DEFAULTS = (("extract_fluid", "auto"), ("simplify", "auto"), ("simplify_siz
                  ("gas_pr", None), ("transient", False), ("end_time", None), ("max_co", None), ("rot_rpm", None),
                  ("rot_axis", None), ("rot_origin", None), ("rot_radius", None), ("rot_length", None),
                  ("quasi2d", False), ("mesh_scale", 1.0), ("roughness", None), ("inlet_table", ""), ("porous", ""),
-                 ("fan_curve", ""))
+                 ("fan_curve", ""), ("init_from", ""))
 
 
 def run_hash(cfg: RunConfig) -> str:
     p = asdict(cfg)
-    for k in ("source", "name", "keep_mesh", "param_value", "mode", "force", "cores", "timeout"):
+    for k in ("source", "name", "keep_mesh", "param_value", "mode", "force", "cores", "timeout", "resume"):
         p.pop(k, None)
     p["rho"], p["nu"] = cfg.resolved_rho(), cfg.resolved_nu()
     p.pop("mesh_parallel", None)  # yürütme ayrıntısı (çekirdek sayısı gibi)
@@ -999,9 +1001,22 @@ def mesh_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, ru
 
 
 def solve_case(case: Path, cfg: RunConfig, phys: dict, cores: int, runner: StageRunner,
-               echo=print) -> tuple[dict, int, list[str]]:
+               echo=print, init: str | None = None) -> tuple[dict, int, list[str]]:
+    """init: None | 'resume' (son zaman klasörü kopyalandı) | <kaynak vaka yolu> (mapFields ile eşle)."""
     warnings: list[str] = []
     _reset_zero(case)
+    mapped = init == "resume"
+    if init and init != "resume":
+        echo(f"  [SOLVE] mapFields: başlangıç alanı {init} son çözümünden eşleniyor")
+        rc, mlines = runner.run(["mapFields", init, "-consistent", "-sourceTime", "latestTime"], "mapFields",
+                                "SOLVER", 300, raise_on_fail=False)
+        if rc == 0:
+            mapped = True
+            phys.setdefault("notes", []).append(f"Başlangıç alanı eşlendi (mapFields): {init}")
+        else:
+            warnings.append("MAPFIELDS_SKIPPED: mapFields başarısız (yama adları farklı olabilir); standart "
+                            "başlangıç alanı kullanıldı.")
+            _reset_zero(case)
     prof = phys["prof"]
     app = prof["app"]
     tv = phys.get("time") or {}
@@ -1088,7 +1103,7 @@ def solve_case(case: Path, cfg: RunConfig, phys: dict, cores: int, runner: Stage
         if rc != 0:
             warnings.append("MPI_FALLBACK: decomposePar başarısız; tek çekirdeğe düşüldü.")
             used = 1
-    if prof["potential"]:
+    if prof["potential"] and not mapped:
         echo("  [SOLVE] potentialFoam (başlangıç alanı yumuşatma)")
         rc, _ = runner.run(par(["potentialFoam"]) if used > 1 else ["potentialFoam"], "potentialFoam", "SOLVER",
                            min(120, t_solve), raise_on_fail=False)
@@ -1166,16 +1181,77 @@ def prepare_case(cfg: RunConfig, echo=print, lock: RunLock | None = None,
     return case, meta
 
 
+def latest_time(case: Path) -> Path | None:
+    """Sıfırdan büyük en son zaman klasörü (yoksa None)."""
+    tds = [t for t in time_dirs(case) if float(t.name) > 0] if case.exists() else []
+    return tds[-1] if tds else None
+
+
+def resolve_init_source(ref: str) -> Path:
+    """--init-from: vaka adı, runs/<vaka> veya case klasörü -> çözüm içeren case klasörü."""
+    p = Path(ref)
+    for c in (p, p / "case", runs_dir() / safe_name(p.name) / "case", RUNS_DIR.parent / p, RUNS_DIR.parent / p / "case"):
+        if (c / "constant" / "polyMesh").exists() and latest_time(c):
+            return c.resolve()
+    raise CFDError("PREFLIGHT", f"Başlangıç alanı kaynağı bulunamadı veya çözüm içermiyor: {ref}",
+                   code="NO_INIT_SOURCE",
+                   hint="Ağı saklanmış bir vaka verin (run varsayılanı saklar; opt/sweep için --keep-mesh).")
+
+
+def resume_source(cfg: RunConfig) -> Path:
+    src = runs_dir() / safe_name(cfg.name or Path(cfg.source).stem) / "case"
+    if not ((src / "constant" / "polyMesh").exists() and latest_time(src)):
+        raise CFDError("PREFLIGHT", f"Devam edilecek çözüm yok: {src.relative_to(RUNS_DIR.parent)}",
+                       code="NO_RESUME", hint="Önce aynı --name ile çalıştırın (ağ saklanmalı) veya --resume "
+                       "olmadan yeniden başlatın. Zaman aşımına uğrayan vakalar otomatik saklanır.")
+    return src
+
+
+def _set_end_time(case: Path, end: float, steady: bool) -> None:
+    cd = case / "system" / "controlDict"
+    t = cd.read_text()
+    t = re.sub(r"^endTime\s+[^;]+;", f"endTime         {end:.10g};", t, flags=re.M)
+    if steady:
+        t = re.sub(r"^writeInterval\s+[^;]+;", f"writeInterval   {max(int((end) // 5), 1)};", t, flags=re.M)
+    cd.write_text(t)
+
+
 def run_prepared(cfg: RunConfig, case: Path, meta: dict, echo=print) -> CaseResult:
-    """Hazır geometri ile ağ + çözüm."""
+    """Hazır geometri ile ağ + çözüm (isteğe bağlı: --resume aynı ağdan devam, --init-from mapFields)."""
     runner = StageRunner(case, echo)
     plan = plan_mesh(meta, cfg)
     prof = PH.solver_profile(cfg, meta)
     PH.validate_options(cfg, meta, prof)
     cores = resolve_cores(cfg.cores, plan["estimate"])
-    mesh, mwarn = mesh_case(case, meta, cfg, plan, cores, runner, echo)
+    rsrc = resume_source(cfg) if cfg.resume else None
+    init_src = str(resolve_init_source(cfg.init_from)) if (cfg.init_from and not rsrc) else None
+    if rsrc and (rsrc / "mesh_info.json").exists():
+        shutil.rmtree(case / "constant" / "polyMesh", ignore_errors=True)
+        shutil.copytree(rsrc / "constant" / "polyMesh", case / "constant" / "polyMesh")
+        mesh, mwarn = json.loads((rsrc / "mesh_info.json").read_text(encoding="utf-8")), []
+        echo(f"  [MESH] önceki ağ yeniden kullanıldı ({mesh.get('cells', '?')} hücre)")
+    else:
+        mesh, mwarn = mesh_case(case, meta, cfg, plan, cores, runner, echo)
+    (case / "mesh_info.json").write_text(json.dumps(mesh, default=str), encoding="utf-8")
     phys = setup_case(case, meta, cfg, plan, cores, mesh.get("layers", False))
-    solver, used, swarn = solve_case(case, cfg, phys, cores, runner, echo)
+    init = init_src
+    if rsrc:
+        last = latest_time(rsrc)
+        t_last = float(last.name)
+        shutil.copytree(last, case / last.name)
+        tv = phys.setdefault("time", {})
+        end = float(tv.get("end_time") or cfg.iters)
+        if not prof["transient"]:
+            end = t_last + cfg.iters          # devam: --iter kadar ek iterasyon
+        elif t_last >= end * (1 - 1e-6):
+            end = t_last + end                # süre zaten doldu: aynı süre kadar uzat
+        tv["end_time"] = end
+        _set_end_time(case, end, not prof["transient"])
+        echo(f"  [SOLVE] devam: {'iter' if not prof['transient'] else 't'} = {t_last:g} -> {end:.6g}")
+        init = "resume"
+        meta.setdefault("notes", []).append(f"Önceki çözümden devam edildi ({'iter' if not prof['transient'] else 't'}"
+                                            f" = {t_last:g}).")
+    solver, used, swarn = solve_case(case, cfg, phys, cores, runner, echo, init=init)
     return CaseResult(case, meta, plan, phys, mesh, solver, used,
                       warnings=list(meta.get("warnings", [])) + plan["warnings"] + mwarn + swarn)
 
@@ -1200,7 +1276,8 @@ def finalize_case(res: CaseResult, dest: Path, keep_mesh: bool) -> None:
     if keep_mesh:
         tgt = dest / "case"
         tgt.mkdir()
-        for item in ["0", "constant", "system", "case.foam", *[t.name for t in time_dirs(case)[-1:]]]:
+        for item in ["0", "constant", "system", "case.foam", "mesh_info.json",
+                     *[t.name for t in time_dirs(case)[-1:]]]:
             src = case / item
             if not src.exists() or (tgt / item).exists():
                 continue
@@ -1211,16 +1288,38 @@ def finalize_case(res: CaseResult, dest: Path, keep_mesh: bool) -> None:
     shutil.rmtree(case, ignore_errors=True)
 
 
-def save_failure_logs(name: str, dest: Path) -> None:
+def save_failure_logs(name: str, dest: Path, keep_partial: bool = True) -> bool:
+    """Logları saklar; çözüm ilerlemişse (zaman klasörü > 0) ağ + son zamanı runs/<vaka>/case'e kaydeder
+    (--resume ile kaldığı yerden devam). Döndürür: devam edilebilir kayıt yapıldı mı."""
     case = WORK_ROOT / safe_name(name)
     if not case.exists():
-        return
+        return False
     logs = dest / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     for lf in case.glob("log.*"):
         lines = lf.read_text(errors="replace").splitlines()
         (logs / lf.name).write_text("\n".join(lines[-500:]) + "\n", encoding="utf-8")
+    kept = False
+    if keep_partial and (case / "constant" / "polyMesh").exists():
+        try:
+            if (case / "processor0").exists() and not latest_time(case):
+                subprocess.run(["reconstructPar", "-latestTime"], cwd=case, capture_output=True, timeout=180)
+            last = latest_time(case)
+            if last:
+                tgt = dest / "case"
+                shutil.rmtree(tgt, ignore_errors=True)
+                tgt.mkdir(parents=True)
+                for item in ("0", "constant", "system", "case.foam", "mesh_info.json", last.name):
+                    src = case / item
+                    if src.is_dir():
+                        shutil.copytree(src, tgt / item, ignore=shutil.ignore_patterns("*.eMesh", "*.obj"))
+                    elif src.exists():
+                        shutil.copy2(src, tgt / item)
+                kept = True
+        except (OSError, subprocess.SubprocessError):
+            kept = False
     shutil.rmtree(case, ignore_errors=True)
+    return kept
 
 
 def runs_dir() -> Path:
