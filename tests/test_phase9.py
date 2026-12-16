@@ -244,3 +244,63 @@ class TestConfidenceAndExport(unittest.TestCase):
         self.assertIn(["delta_p_total_pa", "12.5"], rows)
         pdf = EX.write_pdf(d / "a.pdf", s)
         self.assertTrue(pdf.read_bytes().startswith(b"%PDF"))
+
+
+# ----------------------------------------------------------------------------- G5: tasarım çalışmaları, devam
+from core import design as DS  # noqa: E402
+
+
+class TestDesign(unittest.TestCase):
+    def _s(self, dp, share=None):
+        return {"metrics": {"delta_p_total_pa": dp, "outlets": [{"name": "outlet_1", "share_pct": share or 50}]}}
+
+    def test_objectives(self):
+        o = DS.parse_objective("", "internal")
+        self.assertEqual((o["key"], o["sense"]), ("delta_p_total_pa", "min"))
+        self.assertEqual(DS.parse_objective("", "external")["key"], "cd")
+        o = DS.parse_objective("q:max", "internal")
+        self.assertEqual((o["key"], o["sense"]), ("flow_lpm", "max"))
+        o = DS.parse_objective("share:outlet_1:target=40", "internal")
+        self.assertEqual(DS.score(self._s(10, 55), o), (15.0, 55.0))
+        self.assertEqual(DS.score(self._s(10), DS.parse_objective("dp:max", "internal")), (-10.0, 10.0))
+        self.assertEqual(DS.score(None, o)[0], DS.PENALTY)
+        for bad in ("dp:target=abc", "share:a:b:c"):
+            with self.subTest(bad=bad), self.assertRaises(DS.ObjectiveError):
+                DS.parse_objective(bad, "internal")
+        with self.assertRaises(DS.ObjectiveError):
+            DS.parse_objectives("dp", "internal")
+
+    def test_pareto_and_knee(self):
+        pts = [[1, 5], [2, 2], [5, 1], [3, 3], [6, 6]]
+        self.assertEqual(DS.pareto_front(pts), [0, 1, 2])
+        self.assertEqual(DS.knee_point(pts, [0, 1, 2]), 1)
+
+    def test_tornado(self):
+        rows = DS.tornado_rows(10.0, ["a", "b"], [9.0, 5.0], [11.0, 16.0], [1, 2], [3, 4])
+        self.assertEqual([r["name"] for r in rows], ["b", "a"])
+        self.assertAlmostEqual(rows[0]["swing_pct"], 110.0)
+
+
+class TestResume(unittest.TestCase):
+    def test_hash_and_sources(self):
+        src = Path(tempfile.mkdtemp()) / "g.stl"
+        src.write_text("solid a\nendsolid a\n")
+        a = C.RunConfig(source=str(src), vel=1)
+        self.assertEqual(C.run_hash(a), C.run_hash(C.RunConfig(source=str(src), vel=1, resume=True)))
+        self.assertNotEqual(C.run_hash(a), C.run_hash(C.RunConfig(source=str(src), vel=1, init_from="x")))
+        with self.assertRaises(CFDError):
+            C.resolve_init_source("/yok/vaka")
+        with self.assertRaises(CFDError):
+            C.resume_source(C.RunConfig(source=str(src), vel=1, name="yok_boyle_vaka_123"))
+
+    def test_latest_time_and_end(self):
+        d = Path(tempfile.mkdtemp())
+        for t in ("0", "50", "120", "constant"):
+            (d / t).mkdir()
+        self.assertEqual(C.latest_time(d).name, "120")
+        (d / "system").mkdir()
+        (d / "system" / "controlDict").write_text("endTime         100;\nwriteInterval   100;\n")
+        C._set_end_time(d, 220, True)
+        t = (d / "system" / "controlDict").read_text()
+        self.assertIn("endTime         220;", t)
+        self.assertIn("writeInterval   44;", t)

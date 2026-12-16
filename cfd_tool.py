@@ -35,6 +35,7 @@ from core import (ROOT, RUNS_DIR, STOP_EVENT, WORK_ROOT, CFDError, install_signa
                   kill_all_active)
 from core import advisor as AD  # noqa: E402
 from core import cfd as C  # noqa: E402
+from core import design as D  # noqa: E402
 from core import presets as PS  # noqa: E402
 from core import physics as PH  # noqa: E402
 from core import report as R  # noqa: E402
@@ -99,6 +100,10 @@ def add_physics_args(p: argparse.ArgumentParser, quality_default: str) -> None:
     p.add_argument("--outlet-dir", help="Çıkış yönleri (örn. +x veya +y,-y)")
     p.add_argument("--wait", type=float, default=0.0, help="Başka analiz çalışıyorsa bu kadar sn bekle")
     p.add_argument("--force", action="store_true", help="Önbelleği yok say, yeniden çöz")
+    p.add_argument("--resume", action="store_true",
+                   help="Kaldığı yerden devam: aynı --name vakasının ağı + son çözümü (kararlı: --iter kadar ek iterasyon)")
+    p.add_argument("--init-from", default="",
+                   help="Başlangıç alanı: önceki vakanın son çözümü (mapFields; ör. kaba ağ çözümü -> ince ağ)")
     p.add_argument("--extract-fluid", choices=["auto", "on", "off"], default="auto",
                    help="Cidarlı (içi boş) parçadan iç akışkan hacmini çıkar (auto: delikli uç yüzey varsa)")
     p.add_argument("--simplify", choices=["off", "auto", "full"], default="auto",
@@ -174,7 +179,8 @@ def make_cfg(a, source: str, name: str | None, mode: str, param_value: str = "",
                        rot_length=a.rot_length, quasi2d=a.quasi_2d,
                        mesh_scale=float(getattr(a, "mesh_scale", 1.0) or 1.0),
                        roughness=getattr(a, "roughness", None), inlet_table=(getattr(a, "inlet_table", "") or "").strip(),
-                       porous=(getattr(a, "porous", "") or "").strip())
+                       porous=(getattr(a, "porous", "") or "").strip(),
+                       init_from=(getattr(a, "init_from", "") or "").strip(), resume=bool(getattr(a, "resume", False)))
 
 
 def resolve_timeout(a) -> float:
@@ -265,7 +271,7 @@ def run_one(cfg: C.RunConfig, lock: C.RunLock | None, dry_run: bool = False, qui
             raise CFDError("PREFLIGHT", f"Girdi bulunamadı: {cfg.source}", code="NO_INPUT",
                            hint="Yolu proje köküne göre verin (örn. geometries/parca.step).")
         h = C.run_hash(cfg)
-        cached = None if (cfg.force or dry_run) else R.find_cached(h, runs)
+        cached = None if (cfg.force or cfg.resume or dry_run) else R.find_cached(h, runs)
         if cached:
             s = json.loads((runs / cached["case_name"] / "summary.json").read_text(encoding="utf-8"))
             echo(f"[CACHE] {name}: aynı geometri+parametre (imza {h}) daha önce çözüldü -> runs/{cached['case_name']}/")
@@ -348,7 +354,9 @@ def _record_failure(name, cfg, h, err: CFDError, dest: Path, dry_run: bool) -> N
         shutil.rmtree(WORK_ROOT / f"{name}__dry", ignore_errors=True)
         return
     try:
-        C.save_failure_logs(name, dest)
+        if C.save_failure_logs(name, dest, keep_partial=cfg.keep_mesh):
+            echo(f"[INFO] Kısmi çözüm saklandı: runs/{name}/case -> aynı komuta --resume ekleyerek kaldığı yerden "
+                 "devam edebilirsiniz.")
         dest.mkdir(parents=True, exist_ok=True)
         (dest / "error.json").write_text(json.dumps({"stage": err.stage, "code": err.code, "reason": err.reason,
                                                      "hint": err.hint, "last_lines": err.last_lines,
@@ -538,18 +546,21 @@ def run_batch(a, base: str, jobs: list[tuple[str, list[float]]], lock, workers: 
     return out
 
 
-def _objective_value(s: dict | None, flow: str) -> float:
-    if not s:
-        return PENALTY
-    v = s["metrics"].get("cd" if flow == "external" else "delta_p_total_pa")
-    return float(v) if isinstance(v, (int, float)) and math.isfinite(v) else PENALTY
-
-
 class _Stop(Exception):
     pass
 
 
+def _objective(a):
+    try:
+        return D.parse_objective(getattr(a, "objective", None), a.flow)
+    except D.ObjectiveError as e:
+        raise CFDError("PREFLIGHT", str(e), code="BAD_OPTION",
+                       hint="Örnek: --objective dp | q:max | t_out:target=320 | share:outlet_1:target=50") from None
+
+
 def cmd_opt(a) -> int:
+    if getattr(a, "objectives", None):
+        return cmd_pareto(a)
     import numpy as np
     from scipy.optimize import minimize, minimize_scalar
     from scipy.stats import qmc
@@ -567,7 +578,8 @@ def cmd_opt(a) -> int:
         steps = st * n if len(st) == 1 else st
     base = C.safe_name(a.name or Path(a.script).stem + "_opt")
     budget = max(1, a.evals)
-    key = "Cd" if a.flow == "external" else "dP_total [Pa]"
+    obj = _objective(a)
+    key = obj["label"]
 
     def quantize(x) -> tuple:
         q = []
@@ -581,12 +593,15 @@ def cmd_opt(a) -> int:
     state = {"calls": 0, "real": 0, "local": False, "best_hist": []}
 
     def record(k: int, xq: tuple, s, name: str, shown: int | None = None) -> float:
-        val = _objective_value(s, a.flow)
+        val, raw = D.score(s, obj)
         cache[xq] = val
-        log.append({"eval": k, "params": list(xq), "value": val, "status": "OK" if val < PENALTY else "FAILED",
+        log.append({"eval": k, "params": list(xq), "value": val, "raw": raw,
+                    "status": "OK" if val < PENALTY else "FAILED",
                     "case": name, "phase": "local" if state["local"] else "explore"})
         tag = f" (e{k:03d})" if shown else ""
-        echo(f"[OPT {shown or k}/{budget}]{tag} {key} = {'FAILED (1e12 ceza)' if val >= PENALTY else f'{val:.6g}'}")
+        extra = f" (değer {raw:.6g})" if raw is not None and obj["sense"] != "min" else ""
+        echo(f"[OPT {shown or k}/{budget}]{tag} {key} = "
+             f"{'FAILED (1e12 ceza)' if val >= PENALTY else f'{val:.6g}'}{extra}")
         return val
 
     with C.RunLock(wait_s=a.wait) as lock:
@@ -684,10 +699,131 @@ def cmd_opt(a) -> int:
         top = [C.runs_dir() / e["case"] for e in valid[:6] if (C.runs_dir() / e["case"] / "summary.json").exists()]
         if len(top) >= 2:
             R.compare_cases(top, C.runs_dir() / f"{base}_comparison.html")
-        echo(f"| EN İYİ: {valid[0]['params']} -> {key} = {valid[0]['value']:.6g} | runs/{valid[0]['case']}/report.html")
+        b = valid[0]
+        raw = f" (değer {b['raw']:.6g})" if b.get("raw") is not None and obj["sense"] != "min" else ""
+        echo(f"| EN İYİ: {b['params']} -> {key} = {b['value']:.6g}{raw} | runs/{b['case']}/report.html")
     echo(f"| Rapor: runs/{out.name}")
     echo("+" + "-" * 70)
     return 0 if valid else 1
+
+
+def _parse_bounds(a) -> tuple[list[float], list[float]] | None:
+    lo = [float(x) for x in a.min.split(",")]
+    hi = [float(x) for x in a.max.split(",")]
+    if len(lo) != len(hi) or not 1 <= len(lo) <= 4 or any(h <= l for l, h in zip(lo, hi)):
+        echo("[HATA] --min ve --max aynı sayida (1-4) olmalı ve her min < max olmalı.")
+        return None
+    return lo, hi
+
+
+def cmd_pareto(a) -> int:
+    """Çok amaçlı: Latin Hypercube (paralel) + Pareto cephesi + uzlaşma noktası."""
+    from scipy.stats import qmc
+    try:
+        objs = D.parse_objectives(a.objectives, a.flow)
+    except D.ObjectiveError as e:
+        echo(f"[HATA] {e}")
+        return 2
+    b = _parse_bounds(a)
+    if not b:
+        return 2
+    lo, hi = b
+    base = C.safe_name(a.name or Path(a.script).stem + "_pareto")
+    n_pts = max(2, a.evals)
+    pts = qmc.scale(qmc.LatinHypercube(d=len(lo), seed=a.seed).random(n_pts), lo, hi)
+    jobs = [(f"e{k:03d}", [round(float(v), 6) for v in p]) for k, p in enumerate(pts, 1)]
+    workers, per = parallel_plan(a, len(jobs))
+    echo(f"[PARETO] {len(jobs)} tasarım (LHS) | amaçlar: " + ", ".join(o["spec"] for o in objs) +
+         f" | {workers} eşzamanlı vaka")
+    log = []
+    with C.RunLock(wait_s=a.wait) as lock:
+        try:
+            if workers > 1:
+                res = run_batch(a, base, jobs, lock, workers, per,
+                                on_done=lambda t, s, n: echo(f"[PARETO] {t}: {'OK' if s else 'FAILED'}"))
+            else:
+                res = {}
+                for i, (tag, params) in enumerate(jobs, 1):
+                    echo(f"\n[PARETO {i}/{len(jobs)}] parametreler = {params}")
+                    res[tag] = _parametric_case(a, base, tag, params, lock, quiet=i > 1)
+        except KeyboardInterrupt:
+            echo("[PARETO] kullanıcı durdurdu")
+            res = {}
+    for tag, params in jobs:
+        s, name = res.get(tag, (None, C.safe_name(f"{base}_{tag}")))
+        sc = [D.score(s, o) for o in objs]
+        ok = all(v[0] < PENALTY for v in sc)
+        log.append({"eval": int(tag[1:]), "params": params, "score": [v[0] for v in sc],
+                    "raw": [v[1] for v in sc], "status": "OK" if ok else "FAILED", "case": name})
+    ok = [e for e in log if e["status"] == "OK"]
+    front = D.pareto_front([e["score"] for e in ok])
+    knee = D.knee_point([e["score"] for e in ok], front)
+    for i in front:
+        ok[i]["pareto"] = True
+    if knee is not None:
+        ok[knee]["knee"] = True
+    out = D.write_pareto_report(C.runs_dir() / f"{base}_pareto.html", base, log, objs, front, knee, a)
+    echo("\n+-- PARETO ÖZETİ " + "-" * 54)
+    for e in log:
+        vals = "  ".join(f"{o['spec']}={R.fmt(v, 5)}" for o, v in zip(objs, e["raw"]))
+        mark = " <== UZLAŞMA" if e.get("knee") else " * Pareto" if e.get("pareto") else ""
+        echo(f"| e{e['eval']:03d} {str(e['params']):24s} {vals if e['status'] == 'OK' else 'FAILED'}{mark}")
+    echo(f"| Pareto cephesi: {len(front)}/{len(ok)} geçerli tasarım | Rapor: runs/{out.name}")
+    echo("+" + "-" * 70)
+    return 0 if ok else 1
+
+
+def cmd_sens(a) -> int:
+    """Hassasiyet (tornado): taban + her parametre için -/+ delta (tek seferde bir parametre)."""
+    base_p = [float(x) for x in a.base.split(",")]
+    names = [x.strip() for x in a.names.split(",")] if a.names else [f"p{i + 1}" for i in range(len(base_p))]
+    if len(names) != len(base_p):
+        echo("[HATA] --names sayısı --base ile aynı olmalı.")
+        return 2
+    obj = _objective(a)
+    dl = a.delta / 100.0
+    jobs = [("base", base_p)]
+    for i in range(len(base_p)):
+        for sgn, tag in ((-1, "lo"), (1, "hi")):
+            p = list(base_p)
+            p[i] = round(base_p[i] * (1 + sgn * dl) if base_p[i] else sgn * dl, 6)
+            jobs.append((f"{tag}{i + 1}", p))
+    base = C.safe_name(a.name or Path(a.script).stem + "_sens")
+    workers, per = parallel_plan(a, len(jobs))
+    echo(f"[SENS] {len(jobs)} vaka (taban + {len(base_p)} x 2) | ±%{a.delta:g} | amaç {obj['label']} | "
+         f"{workers} eşzamanlı vaka")
+    with C.RunLock(wait_s=a.wait) as lock:
+        try:
+            if workers > 1:
+                res = run_batch(a, base, jobs, lock, workers, per,
+                                on_done=lambda t, s, n: echo(f"[SENS] {t}: {'OK' if s else 'FAILED'}"))
+            else:
+                res = {}
+                for i, (tag, params) in enumerate(jobs, 1):
+                    echo(f"\n[SENS {i}/{len(jobs)}] {tag}: parametreler = {params}")
+                    res[tag] = _parametric_case(a, base, tag, params, lock, quiet=i > 1)
+        except KeyboardInterrupt:
+            echo("[SENS] kullanıcı durdurdu")
+            res = {}
+    raw = {t: D.raw_value((res.get(t) or (None, ""))[0], obj["key"]) for t, _ in jobs}
+    if raw["base"] is None:
+        echo("[HATA] Taban vaka başarısız; hassasiyet hesaplanamadı.")
+        return 1
+    pm = dict(jobs)
+    rows = D.tornado_rows(raw["base"], names, [raw[f"lo{i + 1}"] for i in range(len(names))],
+                          [raw[f"hi{i + 1}"] for i in range(len(names))],
+                          [pm[f"lo{i + 1}"][i] for i in range(len(names))], [pm[f"hi{i + 1}"][i] for i in range(len(names))])
+    obj_raw = {**obj, "label": D.LABELS.get(obj["key"], obj["key"])}
+    out = D.write_tornado_report(C.runs_dir() / f"{base}_tornado.html", base, obj_raw, base_p, raw["base"], rows,
+                                 a.delta, a)
+    echo("\n+-- HASSASİYET ÖZETİ (tornado) " + "-" * 40)
+    echo(f"| taban {base_p} -> {obj_raw['label']} = {raw['base']:.6g}")
+    for r in rows:
+        echo(f"| {r['name']:12s} -%{a.delta:g}: {R.fmt(r['lo'], 5):>10s} | +%{a.delta:g}: {R.fmt(r['hi'], 5):>10s} | "
+             f"salınım {R.fmt(r['swing'], 4)} (%{R.fmt(r['swing_pct'], 3)})")
+    echo(f"| Rapor: runs/{out.name}")
+    echo("+" + "-" * 70)
+    return 0
 
 
 def cmd_sweep(a) -> int:
@@ -1094,6 +1230,9 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--step", default="auto", help="Kuantizasyon adımı (auto: aralık %%1, en az 0.05)")
             p.add_argument("--evals", type=int, default=12, help="Gerçek CFD değerlendirme bütçesi")
             p.add_argument("--seed", type=int, default=0)
+            p.add_argument("--objective", help="Amaç: dp | cd | q:max | t_out:target=320 | share:outlet_1:target=50 "
+                                               "(target = ters tasarım: hedef değere ulaşan geometri)")
+            p.add_argument("--objectives", help="Çok amaçlı (Pareto): 'dp:min,q:max' -> LHS + Pareto cephesi raporu")
         else:
             p.add_argument("--values", required=True, help='"v1,v2,v3" (tek parametre) veya "10,5;20,10" (çoklu)')
         add_physics_args(p, "fast")
@@ -1101,6 +1240,17 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Eşzamanlı vaka sayısı (auto: çekirdek ve belleğe göre; 1: sıralı)")
         p.add_argument("--name", help="Seri adı")
         p.add_argument("--keep-mesh", action="store_true", help="Ağ ve zaman klasörlerini sakla")
+
+    p = sub.add_parser("sens", help="Hassasiyet analizi (tornado): her parametre ±delta")
+    p.add_argument("--script", required=True, help="build_geometry(*params) -> str içeren betik")
+    p.add_argument("--base", required=True, help="Taban parametreler: 30,20")
+    p.add_argument("--delta", type=float, default=10.0, help="Değişim yüzdesi (varsayılan ±%%10)")
+    p.add_argument("--names", help="Parametre adları: aci,yaricap")
+    p.add_argument("--objective", help="İzlenen metrik (opt ile aynı sözdizimi; varsayılan dP_total / Cd)")
+    add_physics_args(p, "fast")
+    p.add_argument("--parallel", default="auto")
+    p.add_argument("--name", help="Seri adı")
+    p.add_argument("--keep-mesh", action="store_true")
 
     p = sub.add_parser("batch", help="Toplu vaka: CSV'deki her satır bir analiz (paralel) + toplu tablo/Excel")
     p.add_argument("csv", help="Vaka dosyası: name,source,vel,flow_rate,model,... (CLI seçenek adları sütun olur)")
@@ -1145,7 +1295,7 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-DIR_OPTS = ("--inlet-dir", "--outlet-dir", "--flow-dir", "--min", "--max", "--values")
+DIR_OPTS = ("--inlet-dir", "--outlet-dir", "--flow-dir", "--min", "--max", "--values", "--base")
 
 
 def normalize_argv(argv: list[str]) -> list[str]:
@@ -1180,7 +1330,7 @@ def parse_with_preset(argv: list[str]) -> argparse.Namespace:
             pre = argv[i + 1]
         elif tok.startswith("--preset="):
             pre = tok.split("=", 1)[1]
-    if pre in PS.PRESETS and argv and argv[0] in ("run", "opt", "sweep"):
+    if pre in PS.PRESETS and argv and argv[0] in ("run", "opt", "sweep", "sens"):
         PS.apply(_subparser(ap, argv[0]), pre)
     return ap.parse_args(argv)
 
@@ -1196,7 +1346,7 @@ def main(argv=None) -> int:
     if args.cmd != "clean":
         C.sweep_orphans()
     try:
-        return {"run": cmd_run, "opt": cmd_opt, "sweep": cmd_sweep, "compare": cmd_compare, "batch": cmd_batch,
+        return {"run": cmd_run, "opt": cmd_opt, "sweep": cmd_sweep, "compare": cmd_compare, "batch": cmd_batch, "sens": cmd_sens,
                 "export": cmd_export, "presets": cmd_presets, "export3d": cmd_export3d, "clean": cmd_clean,
                 "validate": cmd_validate}[args.cmd](args)
     except CFDError as err:

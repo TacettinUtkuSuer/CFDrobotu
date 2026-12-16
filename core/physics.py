@@ -586,7 +586,7 @@ def time_values(meta: dict, cfg, prof: dict, plan: dict) -> dict:
     if not prof["transient"]:
         it = int(cfg.iters)
         return {"END_TIME": it, "DELTA_T": 1, "TIME_CONTROLS": "", "WRITE_CONTROL": "timeStep",
-                "WRITE_INTERVAL": max(it, 1), "DDT_SCHEME": "steadyState", "N_OUTER": 1,
+                "WRITE_INTERVAL": max(it // 5, 1),  # ara kayıt: zaman aşımında --resume ile devam "DDT_SCHEME": "steadyState", "N_OUTER": 1,
                 "end_time": float(it), "dt": 1.0}
     u = max(prof["u_ref"], 1e-6)
     c = prof["gas"]["c"] if prof["highmach"] else 0.0
