@@ -30,9 +30,16 @@ JOB_FILE = UI_DIR / "job.json"
 DIRS = ["+x", "-x", "+y", "-y", "+z", "-z"]
 SCALES = {"mm": 0.001, "m": 1.0, "inç": 0.0254}
 FLOW_LBL = {"internal": "İç akış", "external": "Dış akış"}
-FLUID_LBL = {"air": "Hava", "water": "Su"}
+FLUID_LBL = {"air": "Hava", "water": "Su", "n2": "Azot (N₂)", "o2": "Oksijen (O₂)", "co2": "CO₂", "he": "Helyum",
+             "h2": "Hidrojen", "ch4": "Metan", "ar": "Argon"}
+MODEL_LBL = {"incompressible": "Sıkıştırılamaz", "compressible": "İdeal gaz / ısıl", "highmach": "Yüksek Mach",
+             "auto": "Otomatik"}
+BC_LBL = {"vel": "Hız", "flow": "Debi", "dp": "Basınç farkı"}
+EXT_BC_LBL = {"vel": "Hız", "mach": "Mach"}
+FLOW_UNITS = ["lpm", "m3/h", "m3/s", "l/s", "kg/s", "kg/h", "g/s", "gpm", "cfm"]
+WALL_LBL = {"adiabatic": "Adyabatik", "t": "Sıcaklık", "q": "Isı akısı"}
 QUAL_LBL = {"fast": "Hızlı", "medium": "Orta", "fine": "İnce"}
-TURB_LBL = {"kOmegaSST": "k-ω SST", "kEpsilon": "k-ε", "laminar": "Laminer"}
+TURB_LBL = {"kOmegaSST": "k-ω SST", "kEpsilon": "k-ε", "laminar": "Laminer", "inviscid": "Viskozitesiz (Euler)"}
 XF_LBL = {"auto": "Otomatik", "on": "Zorla", "off": "Kapalı"}
 SIMP_LBL = {"off": "Kapalı", "auto": "Otomatik", "full": "Tam"}
 MPAR_LBL = {"auto": "Otomatik", "on": "Açık", "off": "Kapalı"}
@@ -235,6 +242,23 @@ def case_kpis(case: str) -> None:
     items += [("Hücre", ui.num(int(m.get("mesh_cells") or 0)), "", f"{QUAL_LBL.get(stt['quality'], stt['quality'])} kalite", "#d6a243"),
               ("İterasyon", ui.num(int(m.get("iterations") or 0)), "", conv, "#b0a58f")]
     html(ui.kpis(items))
+    extra = []
+    if stt.get("model", "incompressible") != "incompressible":
+        extra.append(("Model", MODEL_LBL.get(stt["model"], stt["model"]), "", stt.get("solver", ""), "#8c8f97"))
+    if m.get("mass_flow_kgs") is not None and stt["flow"] == "internal" and stt.get("model", "incompressible") != "incompressible":
+        extra.append(("Kütle debisi", ui.num(m["mass_flow_kgs"]), "kg/s", "", "#4cae7f"))
+    if m.get("t_out_k") is not None:
+        extra.append(("T çıkış", ui.num(m["t_out_k"], 5), "K", f"ΔT {ui.num(m.get('dt_k'), 3)} K", "#d6a243"))
+    if m.get("heat_w") is not None and abs(m["heat_w"]) > 1e-9:
+        extra.append(("Duvar ısısı", ui.num(m["heat_w"]), "W", f"enerji dengesi %{ui.num(m.get('energy_err_pct'), 2)}", "#dc6a5f"))
+    if m.get("mach_max") is not None:
+        extra.append(("max Mach", ui.num(m["mach_max"], 3), "", f"Ma_ref {ui.num(m.get('mach_ref'), 3)}", "#8fa7bd"))
+    if m.get("strouhal") is not None:
+        extra.append(("Strouhal", ui.num(m["strouhal"], 4), "", f"Cl rms {ui.num(m.get('cl_rms'), 3)}", "#1fa198"))
+    if m.get("torque_nm") is not None:
+        extra.append(("Rotor torku", ui.num(m["torque_nm"]), "N·m", f"mil gücü {ui.num(m.get('shaft_power_w'))} W", "#1fa198"))
+    if extra:
+        html(ui.kpis(extra))
     outs = m.get("outlets") or []
     if len(outs) > 1:
         html(ui.kpis([(o["name"], f"%{o['share_pct']:.1f}", "", f"{ui.num(o['flow_lpm'])} L/dk · geri akış %{o['backflow_pct']:.1f}",
@@ -243,7 +267,7 @@ def case_kpis(case: str) -> None:
     for w in warns:
         html(ui.note(w, "warn"))
     if not warns:
-        html(ui.note("OK: 5 sağlık denetiminin tamamı temiz (yakınsama, kütle, Mach, geri akış, y+).", "ok"))
+        html(ui.note("OK: sağlık denetimlerinin tamamı temiz (yakınsama, kütle, Mach, geri akış, y+, enerji).", "ok"))
 
 
 def case_dashboard(case: str, key: str) -> None:
@@ -262,9 +286,10 @@ def case_dashboard(case: str, key: str) -> None:
 def list_geometries() -> list[str]:
     GEOM_DIR.mkdir(exist_ok=True)
     items = sorted(str(p.relative_to(ROOT)) for p in GEOM_DIR.rglob("*")
-                   if p.suffix.lower() in (".step", ".stp", ".stl") and "_gen" not in p.parts)
+                   if p.suffix.lower() in (".step", ".stp", ".stl")
+                   and not any(part.startswith("_") for part in p.relative_to(GEOM_DIR).parts[:-1]))
     dirs = sorted(str(d.relative_to(ROOT)) for d in GEOM_DIR.iterdir()
-                  if d.is_dir() and d.name != "_gen" and any(d.glob("*.stl")))
+                  if d.is_dir() and not d.name.startswith("_") and any(d.glob("*.stl")))
     return items + dirs
 
 
@@ -295,9 +320,12 @@ def physics_form(prefix: str, quality_default: str) -> list[str]:
         flow = _seg("Akış tipi", FLOW_LBL, f"{prefix}_flow", "internal",
                     "İç akış: STEP akışkan hacmi veya cidarlı parça · Dış akış: katı cisim (rüzgâr tüneli)")
         a, b = st.columns(2)
-        vel = a.number_input("Hız [m/s]", 0.01, 500.0, 2.0, 0.1, key=f"{prefix}_vel")
-        fluid = b.selectbox("Akışkan", list(FLUID_LBL), format_func=FLUID_LBL.get, key=f"{prefix}_fluid")
-        turb = st.selectbox("Türbülans modeli", list(TURB_LBL), format_func=TURB_LBL.get, key=f"{prefix}_turb")
+        fluid = a.selectbox("Akışkan", list(FLUID_LBL), format_func=FLUID_LBL.get, key=f"{prefix}_fluid")
+        model = b.selectbox("Fizik modeli", list(MODEL_LBL), format_func=MODEL_LBL.get, key=f"{prefix}_model",
+                            help="Sıkıştırılamaz: simpleFoam/pimpleFoam · İdeal gaz: rhoSimpleFoam/rhoPimpleFoam (enerji, "
+                                 "ısı transferi) · Yüksek Mach: rhoCentralFoam (transonik/süpersonik, şok) · Otomatik: Mach'a göre")
+        turb = st.selectbox("Türbülans modeli", list(TURB_LBL), format_func=TURB_LBL.get, key=f"{prefix}_turb",
+                            help="Viskozitesiz yalnızca ideal gaz / yüksek Mach modellerinde")
     with c2.container(border=True, key=f"card_{prefix}_3", height="stretch"):
         html(ui.card_head("Geometri ve yönler", "Birim, ağızlar ve akış yönü", "compass"))
         a, b = st.columns(2)
@@ -305,7 +333,7 @@ def physics_form(prefix: str, quality_default: str) -> list[str]:
         if flow == "external":
             fdir = b.selectbox("Akış yönü", DIRS, key=f"{prefix}_fd")
             ind, outd, xf = "", "", "auto"
-            st.caption("Tünel otomatik kurulur: önde 3L, arkada 8L, yanlarda 3L.")
+            st.caption("Tünel otomatik kurulur: önde 3L, arkada 8L, yanlarda 3L (yüksek Mach: 1L/4L/2L).")
         else:
             fdir = "+x"
             ind = b.selectbox("Giriş yönü", ["otomatik"] + DIRS, key=f"{prefix}_in")
@@ -333,8 +361,11 @@ def physics_form(prefix: str, quality_default: str) -> list[str]:
                         "Otomatik: >60k hücre ve >1 çekirdekte MPI ile paralel ağ")
             force = st.toggle("Önbelleği yok say (--force)", key=f"{prefix}_force")
             fscale = st.toggle("Birim sigortasını atla (--force-scale)", key=f"{prefix}_fs")
-    args = ["--vel", f"{vel:g}", "--flow", flow, "--fluid", fluid, "--quality", qual, "--turb", turb,
-            "--iter", str(int(iters)), "--scale", f"{SCALES[scale_lbl]:g}"]
+    args = bc_form(prefix, flow, model)
+    args += ["--flow", flow, "--fluid", fluid, "--quality", qual, "--turb", turb,
+             "--iter", str(int(iters)), "--scale", f"{SCALES[scale_lbl]:g}"]
+    if model != "incompressible":
+        args += ["--model", model]
     if flow == "external":
         args.append(f"--flow-dir={fdir}")
     else:
@@ -361,6 +392,90 @@ def physics_form(prefix: str, quality_default: str) -> list[str]:
         args.append("--force")
     if fscale:
         args.append("--force-scale")
+    return args
+
+
+def bc_form(prefix: str, flow: str, model: str) -> list[str]:
+    """2. satır: sınır koşulları | ısıl + zamana bağlı + dönen bölge. CLI argümanları döndürür."""
+    args: list[str] = []
+    c1, c2 = st.columns(2, gap="medium")
+    with c1.container(border=True, key=f"card_{prefix}_14", height="stretch"):
+        html(ui.card_head("Sınır koşulları", "Giriş: hız, debi veya basınç farkı · çıkış basınçları", "login"))
+        if flow == "external":
+            mode = _seg("Serbest akış", EXT_BC_LBL, f"{prefix}_bcx", "vel")
+            if mode == "mach":
+                v = st.number_input("Mach sayısı", 0.05, 10.0, 2.0, 0.1, key=f"{prefix}_mach",
+                                    help="Hız = Ma × ses hızı(T_giriş). Ma ≥ 0.7: Yüksek Mach modeli önerilir")
+                args += ["--mach", f"{v:g}"]
+            else:
+                v = st.number_input("Hız [m/s]", 0.001, 5000.0, 10.0, 0.5, key=f"{prefix}_velx")
+                args += ["--vel", f"{v:g}"]
+        else:
+            mode = _seg("Giriş koşulu", BC_LBL, f"{prefix}_bc", "vel",
+                        "Hız: sabit giriş hızı · Debi: hacimsel/kütlesel debi (çoklu girişte alan oranında) · "
+                        "Basınç farkı: giriş toplam basıncı − çıkış basıncı, debi sonuç olarak çıkar")
+            a, b = st.columns([3, 2])
+            if mode == "flow":
+                q = a.number_input("Debi", 1e-9, 1e9, 10.0, format="%.6g", key=f"{prefix}_q")
+                unit = b.selectbox("Birim", FLOW_UNITS, key=f"{prefix}_qu")
+                args += ["--flow-rate", f"{q:g}{unit}"]
+            elif mode == "dp":
+                dp = a.number_input("ΔP [Pa]", 1e-6, 1e9, 250.0, format="%.6g", key=f"{prefix}_dp")
+                dpt = b.selectbox("Giriş basıncı", ["total", "static"], key=f"{prefix}_dpt",
+                                  format_func={"total": "Toplam (rezervuar)", "static": "Statik"}.get)
+                args += ["--dp", f"{dp:g}", "--dp-type", dpt]
+            else:
+                v = a.number_input("Hız [m/s]", 0.001, 5000.0, 2.0, 0.1, key=f"{prefix}_vel")
+                args += ["--vel", f"{v:g}"]
+            op = st.text_input("Çıkış basınçları [Pa, gösterge]", "", key=f"{prefix}_op",
+                               placeholder="boş: hepsi 0 · örn. 150 veya outlet_1=200,outlet_2=0")
+            if op.strip():
+                args += ["--outlet-p", op.strip().replace(" ", "")]
+    with c2.container(border=True, key=f"card_{prefix}_15", height="stretch"):
+        html(ui.card_head("Isıl, zaman ve dönen bölge", "Enerji denklemi, zamana bağlı çözüm, MRF", "thermostat"))
+        comp = model != "incompressible"
+        a, b, c = st.columns(3)
+        t_in = a.number_input("T giriş [K]", 1.0, 5000.0, 293.15, 1.0, key=f"{prefix}_tin")
+        p_op = b.number_input("p çalışma [Pa, mutlak]", 1.0, 1e9, 101325.0, 1000.0, key=f"{prefix}_pop")
+        wall = c.selectbox("Duvar ısıl", list(WALL_LBL), format_func=WALL_LBL.get, key=f"{prefix}_wall",
+                           help="Sıcaklık/ısı akısı enerji denklemini açar (model otomatik ideal gaza geçer)")
+        if wall == "t":
+            tw = st.number_input("Duvar sıcaklığı [K]", 1.0, 5000.0, 350.0, 1.0, key=f"{prefix}_tw")
+            args += ["--wall-t", f"{tw:g}"]
+        elif wall == "q":
+            qw = st.number_input("Isı akısı [W/m²] (+: akışkana)", -1e8, 1e8, 1000.0, 100.0, key=f"{prefix}_qw")
+            args += ["--wall-q", f"{qw:g}"]
+        if comp or wall != "adiabatic" or abs(t_in - 293.15) > 1e-9 or abs(p_op - 101325.0) > 1e-6:
+            args += ["--t-in", f"{t_in:g}", "--p-op", f"{p_op:g}"]
+        a, b, c = st.columns([1.2, 1, 1], vertical_alignment="bottom")
+        trans = a.toggle("Zamana bağlı", key=f"{prefix}_tr", help="pimpleFoam / rhoPimpleFoam (Yüksek Mach zaten zamana bağlı)")
+        t_end = b.number_input("Süre [s] (0: oto)", 0.0, 1e6, 0.0, format="%.4g", key=f"{prefix}_tend",
+                               disabled=not trans and model != "highmach")
+        co = c.number_input("maxCo (0: oto)", 0.0, 20.0, 0.0, 0.1, key=f"{prefix}_co",
+                            disabled=not trans and model != "highmach")
+        if trans:
+            args.append("--transient")
+        if (trans or model == "highmach") and t_end:
+            args += ["--end-time", f"{t_end:g}"]
+        if (trans or model == "highmach") and co:
+            args += ["--max-co", f"{co:g}"]
+        with st.expander("Dönen bölge (MRF)", icon=":material/autorenew:"):
+            a, b = st.columns(2)
+            rpm = a.number_input("Devir [dev/dk] (0: kapalı)", -1e6, 1e6, 0.0, 100.0, key=f"{prefix}_rpm")
+            axis = b.text_input("Eksen", "", key=f"{prefix}_rax", placeholder="oto · x, -y, 0,0,1")
+            org = a.text_input("Merkez [model birimi]", "", key=f"{prefix}_rorg", placeholder="oto · 0,0,0")
+            rad = b.number_input("Yarıçap (0: oto)", 0.0, 1e6, 0.0, key=f"{prefix}_rrad")
+            ln = a.number_input("Boy (0: oto)", 0.0, 1e6, 0.0, key=f"{prefix}_rlen")
+            if rpm:
+                args += ["--rpm", f"{rpm:g}"]
+                if axis.strip():
+                    args.append(f"--rot-axis={axis.strip()}")
+                if org.strip():
+                    args.append(f"--rot-origin={org.strip()}")
+                if rad:
+                    args += ["--rot-radius", f"{rad:g}"]
+                if ln:
+                    args += ["--rot-length", f"{ln:g}"]
     return args
 
 
@@ -441,6 +556,8 @@ def tab_run() -> None:
     with st.container(border=True, key="card_6"):
         c = st.columns([2.2, 1, 1, 1.2], gap="small", vertical_alignment="bottom")
         name = c[0].text_input("Vaka adı", "", key="run_name", placeholder="boş: dosya adı")
+        mstudy = c[0].toggle("Ağ bağımsızlığı çalışması (3 ağ + GCI)", key="run_ms",
+                             help="Aynı vakayı hücre boyutu ×1.96 / ×1.4 / ×1.0 ile çözer; Celik GCI belirsizliği raporlanır")
         if not src:
             html(ui.note("geometries/ klasörüne bir .step dosyası koyun veya yukarıdan yükleyin.", "info"))
             return
@@ -452,7 +569,14 @@ def tab_run() -> None:
                        help="~2 sn: kapalı katı, birim, ağızlar, locationInMesh"):
             start_job(base + ["--dry-run"], f"ön kontrol · {Path(src).name}")
         if c[3].button("Analizi başlat", icon=":material/play_arrow:", type="primary", use_container_width=True):
-            start_job(base, f"analiz · {name or Path(src).stem}")
+            if mstudy:
+                start_job(base + ["--mesh-study"], f"ağ bağımsızlığı · {name or Path(src).stem}")
+            else:
+                start_job(base, f"analiz · {name or Path(src).stem}")
+    ms_html = RUNS_DIR / f"{(name.strip() or Path(src).stem)}_mesh_study.html"
+    if mstudy and ms_html.exists():
+        with st.expander("Son ağ bağımsızlığı raporu", icon=":material/grid_on:"):
+            st.components.v1.html(ui.dark_report(ms_html.read_text(encoding="utf-8")), height=620, scrolling=True)
     pv = st.session_state.get("preview")
     if pv and pv["src"] == src:
         render_preview(pv)
@@ -601,6 +725,46 @@ def tab_opt() -> None:
 
 
 # =============================================================================
+# doğrulama
+# =============================================================================
+VAL_CASES = {"pipe_laminar": "Laminer boru (Shah)", "bc_flow_rate": "Debi + çıkış basıncı BC",
+             "bc_pressure": "Basınç farkı BC", "heat_balance": "Isı dengesi / ideal gaz",
+             "pipe_turbulent": "Türbülanslı boru (Colebrook)", "sphere_cd": "Küre Cd (Re 100)",
+             "cone_mach2": "Ma 2 koni (Taylor-Maccoll)", "cylinder_re100": "Silindir Re=100 (St, Cd)",
+             "rotating_sphere": "Dönen küre (MRF) torku"}
+
+
+def tab_validate() -> None:
+    html(ui.page_head("Doğrulama", "Analitik ve deneysel referanslara karşı sapma raporu: aracın doğruluğunu kendi makinenizde görün"))
+    with st.container(border=True, key="card_16"):
+        html(ui.card_head("Doğrulama paketi", "Hızlı ~3 dk · tam paket ~30-60 dk (4 çekirdek)", "verified"))
+        c = st.columns([2, 3, 1.2], vertical_alignment="bottom")
+        suite = c[0].segmented_control("Paket", ["Hızlı", "Tam", "Seçili"], default="Hızlı", key="val_suite",
+                                       width="stretch") or "Hızlı"
+        sel = c[1].multiselect("Vakalar", list(VAL_CASES), format_func=VAL_CASES.get, key="val_sel",
+                               disabled=suite != "Seçili", placeholder="vaka seçin")
+        if c[2].button("Doğrulamayı başlat", icon=":material/verified:", type="primary", use_container_width=True,
+                       disabled=suite == "Seçili" and not sel):
+            cmd = ["validate"] + (["--quick"] if suite == "Hızlı" else []) + \
+                (["--cases", ",".join(sel)] if suite == "Seçili" else [])
+            start_job(cmd, f"doğrulama · {suite.lower()}")
+    out = RUNS_DIR / "validation_report.html"
+    if out.exists():
+        try:
+            data = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
+            rows = data.get("rows", [])
+            n_ok = sum(r["status"] == "PASS" for r in rows)
+            html(ui.kpis([("Geçen ölçüt", f"{n_ok}/{len(rows)}", "", data.get("timestamp", ""),
+                           "#4cae7f" if n_ok == len(rows) else "#d6a243"),
+                          ("Vaka", ui.num(len(data.get("cases", {}))), "", f"paket: {data.get('suite', '')}", "#8c8f97")]))
+        except Exception:  # noqa: BLE001
+            pass
+        st.components.v1.html(ui.dark_report(out.read_text(encoding="utf-8")), height=900, scrolling=True)
+    else:
+        html(ui.note("Henüz doğrulama raporu yok. Hızlı paket ile başlayın.", "info"))
+
+
+# =============================================================================
 # 4. kıyaslama
 # =============================================================================
 def tab_compare() -> None:
@@ -667,7 +831,7 @@ def main() -> None:
     topbar()
     tabs = st.tabs([":material/play_circle: Analiz", ":material/view_in_ar: 3B Sonuç",
                     ":material/model_training: Optimizasyon & Tarama", ":material/compare_arrows: Kıyaslama",
-                    ":material/history: Arşiv"])
+                    ":material/history: Arşiv", ":material/verified: Doğrulama"])
     with tabs[0]:
         tab_run()
     with tabs[1]:
@@ -678,6 +842,8 @@ def main() -> None:
         tab_compare()
     with tabs[4]:
         tab_history()
+    with tabs[5]:
+        tab_validate()
     st.write("")
     live_panel()
     if st.session_state.get("show_report"):

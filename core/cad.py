@@ -550,6 +550,12 @@ def _prepare(a: dict) -> dict:
     p0 = ports[inlet_names[0]]
     c0, n0, dh0 = np.array(p0["center"]), np.array(p0["normal_out"]), p0["dh_m"]
     step = max(0.05 * dh0, 1e-7)
+    if not (inside(c0 - n0 * step)[0] or inside(c0 + n0 * step)[0]):
+        # halka biçimli ağız (ör. eş eksenli boru): alan merkezi yüzeyin dışındadır. Ağız yüzeyinde, merkeze
+        # medyan uzaklıktaki üçgen merkezini kullan (halkada orta yarıçap).
+        tc = tri_cent[labels == inlet_names[0]]
+        dist = np.linalg.norm(tc - c0, axis=1)
+        c0 = tc[int(np.argmin(np.abs(dist - np.median(dist))))]
     if inside(c0 - n0 * step)[0]:
         inward = -n0
     elif inside(c0 + n0 * step)[0]:

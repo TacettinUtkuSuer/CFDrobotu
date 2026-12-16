@@ -8,6 +8,7 @@ Komutlar proje kökünden çalışır. Windows: `cfd.bat <komut>` | Docker içi:
 | "Parça/boru/dirsek/manifold çiz", parametrik model | docs/01_CAD_BUILDER.md    | geometries/<ad>.py            |
 | "Analiz et", "basınç kaybı", "Cd", "tara", "optimize" | docs/02_CFD_RUNNER.md  | tek satır cfd komutu          |
 | "Sonuç ne diyor", uyarı/hata yorumu, ERROR_DIGEST  | docs/03_REPORT_READER.md  | kısa mühendislik yorumu       |
+| "Doğrula", "güvenilir mi", ağ bağımsızlığı, GCI    | docs/04_VALIDATION.md     | `validate` / `--mesh-study`   |
 
 Hızlı karar:
 1. Dosya .step ve içinden akış geçiyorsa  -> `--flow internal` (varsayılan). Cisim etrafından akış -> `--flow external`.
@@ -19,12 +20,27 @@ Hızlı karar:
 5. Hedef metrik: iç akış `delta_p_total_pa` (küçük iyi), dış akış `cd` (küçük iyi).
 6. Dişli/vidalı, radyuslu, pahlı gerçek CAD: sadeleştirme varsayılan açıktır (`--simplify auto`); küçük delikleri de
    kapatmak için `--simplify full`, hiç dokunmamak için `--simplify off`.
-7. Optimizasyon/tarama paralel çalışır (`--parallel auto`); büyük ağda snappyHexMesh de paraleldir (`--mesh-parallel auto`).
+7. Sınır koşulu: kullanıcı debi verdiyse `--flow-rate 12lpm` (kg/s, m3/h da olur), basınç farkı verdiyse
+   `--dp 250`, aksi halde `--vel`. Çıkışlar farklı basınçtaysa `--outlet-p outlet_1=300,outlet_2=0`.
+8. Fizik: Ma > 0.3, sıcaklık/ısı, gaz yoğunluğu değişiyorsa `--model compressible` (ideal gaz, `--fluid co2|he|...`,
+   `--t-in`, `--p-op`, `--wall-t`/`--wall-q`). Transonik/süpersonik (Ma > 0.7, şok): `--model highmach --mach 2`.
+   Emin değilsen `--model auto`.
+9. Girdap kopması / salınım / başlangıç süreci: `--transient` (uzun silindir/kanat için `--quasi-2d`).
+   Fan, pervane, karıştırıcı, dönen mil: `--rpm 3000 --rot-axis x` (MRF; tork ve mil gücü raporlanır).
+10. Sonuç kritikse: `--mesh-study` (3 ağ + GCI). Kurulum şüphesinde: `validate --quick`.
+11. Optimizasyon/tarama paralel çalışır (`--parallel auto`); büyük ağda snappyHexMesh de paraleldir (`--mesh-parallel auto`).
 
 Örnek (iç akış):   cfd.bat run geometries/test_pipe_internal.step --vel 2
 Örnek (manifold):  cfd.bat run geometries/test_manifold_2outlet.step --vel 2 --inlet-dir -x --outlet-dir +y,-y
 Örnek (dişli):     cfd.bat run geometries/test_pipe_threaded.step --vel 2
 Örnek (dış akış):  cfd.bat run geometries/test_body_external.step --vel 10 --flow external
+Örnek (debi):      cfd.bat run geometries/test_manifold_2outlet.step --flow-rate 20lpm --outlet-p outlet_1=50,outlet_2=0 --inlet-dir -x --outlet-dir +y,-y
+Örnek (ΔP):        cfd.bat run geometries/test_pipe_internal.step --dp 250
+Örnek (ısı/gaz):   cfd.bat run parca.step --vel 20 --model compressible --t-in 300 --wall-t 400
+Örnek (süpersonik):cfd.bat run geometries/test_body_external.step --mach 2 --flow external --model highmach --turb inviscid
+Örnek (transient): cfd.bat run silindir.step --vel 0.15 --flow external --transient --quasi-2d --turb laminar
+Örnek (fan, MRF):  cfd.bat run fan.step --vel 5 --rpm 3000 --rot-axis x
+Örnek (doğrula):   cfd.bat validate --quick
 Örnek (optimize):  cfd.bat opt --script geometries/parametric_elbow.py --min 15,16 --max 60,24 --vel 2 --inlet-dir -x --outlet-dir +y
 
 Sonuçlar: runs/<vaka>/report.html (tek dosya), runs/<vaka>/summary.json, results.csv (tüm geçmiş).

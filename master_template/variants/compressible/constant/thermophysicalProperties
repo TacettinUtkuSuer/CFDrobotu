@@ -1,0 +1,46 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| CFD_ENGINE master_template - OpenFOAM ESI v2406                            |
+| setup_tool.py uretir; yer tutucu alanlari core/cfd.py doldurur           |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    location    "constant";
+    object      thermophysicalProperties;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+// Gaz/sivi: {{GAS_LABEL}}
+thermoType
+{
+    type            {{THERMO_TYPE}};
+    mixture         pureMixture;
+    transport       const;
+    thermo          hConst;
+    equationOfState {{EOS}};
+    specie          specie;
+    energy          {{ENERGY}};
+}
+
+mixture
+{
+    specie
+    {
+        molWeight       {{MOL_WEIGHT}};
+    }
+{{EOS_DICT}}
+    thermodynamics
+    {
+        Cp              {{CP}};
+        Hf              0;
+    }
+    transport
+    {
+        mu              {{MU}};
+        Pr              {{PR}};
+    }
+}
+
+// ************************************************************************* //

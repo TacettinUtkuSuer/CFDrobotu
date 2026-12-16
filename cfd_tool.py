@@ -31,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from core import (ROOT, RUNS_DIR, STOP_EVENT, WORK_ROOT, CFDError, install_signal_handlers,  # noqa: E402
                   kill_all_active)
 from core import cfd as C  # noqa: E402
+from core import physics as PH  # noqa: E402
 from core import report as R  # noqa: E402
 
 PENALTY = 1e12
@@ -54,11 +55,20 @@ def echo(msg: str = "") -> None:
 # ortak argüman tanımları
 # =============================================================================
 def add_physics_args(p: argparse.ArgumentParser, quality_default: str) -> None:
-    p.add_argument("--vel", type=float, required=True, help="Giriş / serbest akış hızı [m/s]")
+    g = p.add_argument_group("sınır koşulları (birini seçin)")
+    g.add_argument("--vel", type=float, help="Giriş / serbest akış hızı [m/s]")
+    g.add_argument("--mach", type=float, help="Serbest akış / giriş Mach sayısı (hız = Ma x ses hızı(T_in))")
+    g.add_argument("--flow-rate", help="Giriş debisi: 12lpm, 0.5m3/h, 2e-4 (m3/s), 0.02kg/s, 30kg/h ... (iç akış)")
+    g.add_argument("--dp", type=float, help="Basınç farkı [Pa]: giriş toplam basıncı - çıkış basıncı (iç akış)")
+    g.add_argument("--dp-type", choices=["total", "static"], default="total",
+                   help="--dp girişte toplam (varsayılan, rezervuar) veya statik basınç olarak uygulanır")
+    g.add_argument("--outlet-p", default="",
+                   help="Çıkış statik basınçları [Pa, gösterge]: 150 (hepsi) veya outlet_1=200,outlet_2=0")
     p.add_argument("--flow", choices=["internal", "external"], default="internal",
                    help="internal: STEP akışkan hacmidir | external: STEP katı cisimdir (rüzgâr tüneli)")
     p.add_argument("--flow-dir", default="+x", help="Dış akış yönü (+x,-x,+y,-y,+z,-z)")
-    p.add_argument("--fluid", choices=["air", "water"], default="air")
+    p.add_argument("--fluid", choices=list(PH.GASES), default="air",
+                   help="Akışkan: air, water (sıvı) veya gaz ön ayarı (n2, o2, co2, he, h2, ch4, ar)")
     p.add_argument("--rho", type=float, help="Yoğunluk [kg/m3] (akışkan varsayılanını ezer)")
     p.add_argument("--nu", type=float, help="Kinematik viskozite [m2/s]")
     p.add_argument("--scale", type=float, default=0.001, help="Geometri -> metre çarpanı (mm: 0.001)")
@@ -81,15 +91,69 @@ def add_physics_args(p: argparse.ArgumentParser, quality_default: str) -> None:
                    help="Sadeleştirme eşiği [model birimi, genelde mm] (varsayılan: köşegenin auto %%1, full %%2'si)")
     p.add_argument("--mesh-parallel", choices=["auto", "on", "off"], default="auto",
                    help="snappyHexMesh'i MPI ile paralel çalıştır (auto: >60k hücre ve >1 çekirdek)")
+    g = p.add_argument_group("fizik modeli / ısı transferi")
+    g.add_argument("--model", choices=list(PH.MODELS), default="incompressible",
+                   help="incompressible (simpleFoam/pimpleFoam) | compressible (ideal gaz + enerji: rhoSimpleFoam/"
+                        "rhoPimpleFoam) | highmach (rhoCentralFoam, transonik/süpersonik) | auto (Mach'a göre)")
+    g.add_argument("--t-in", type=float, default=293.15, help="Giriş / serbest akış sıcaklığı [K]")
+    g.add_argument("--p-op", type=float, default=101325.0, help="Çalışma (çıkış / serbest akış) mutlak basıncı [Pa]")
+    g.add_argument("--wall-t", type=float, help="Duvar sıcaklığı [K] (enerji denklemi; varsayılan adyabatik)")
+    g.add_argument("--wall-q", type=float, help="Duvar ısı akısı [W/m2] (pozitif: akışkana ısı)")
+    g.add_argument("--gas-mw", type=float, help="Özel gaz: mol kütlesi [kg/kmol]")
+    g.add_argument("--gas-cp", type=float, help="Özel gaz: cp [J/kgK]")
+    g.add_argument("--gas-mu", type=float, help="Özel gaz: dinamik viskozite [Pa s]")
+    g.add_argument("--gas-pr", type=float, help="Özel gaz: Prandtl sayısı")
+    g = p.add_argument_group("zamana bağlı")
+    g.add_argument("--transient", action="store_true", help="Zamana bağlı çözüm (pimpleFoam / rhoPimpleFoam)")
+    g.add_argument("--end-time", type=float, help="Benzetim süresi [s] (varsayılan: dış akış 100 Lref/U, iç akış 5 geçiş)")
+    g.add_argument("--max-co", type=float, help="En büyük Courant sayısı (varsayılan 0.9; highmach 0.2)")
+    g = p.add_argument_group("dönen bölge (MRF)")
+    g.add_argument("--rpm", type=float, dest="rot_rpm", help="Dönme hızı [dev/dk] (sağ el kuralı, eksen yönünde)")
+    g.add_argument("--rot-axis", help="Dönme ekseni: x, -y, z veya 0,0,1 (varsayılan: akış yönü)")
+    g.add_argument("--rot-origin", help="Eksen üzerindeki nokta [model birimi] (varsayılan: sınır kutusu merkezi)")
+    g.add_argument("--rot-radius", type=float, help="Dönen bölge yarıçapı [model birimi] (varsayılan: parçayı kapsar)")
+    g.add_argument("--rot-length", type=float, help="Dönen bölge boyu [model birimi]")
+    p.add_argument("--quasi-2d", action="store_true",
+                   help="Dış akış, yarı-2B: tünel en uzun dik eksende cismin içinde biter (silindir/kanat kesiti)")
+
+
+def bc_fields(a) -> dict:
+    """--vel / --mach / --flow-rate / --dp -> RunConfig sınır koşulu alanları (tek seçim)."""
+    given = [k for k in ("vel", "mach", "flow_rate", "dp") if getattr(a, k, None) not in (None, "")]
+    if len(given) > 1:
+        raise CFDError("PREFLIGHT", "Birden fazla sınır koşulu verildi: " + ", ".join("--" + g.replace("_", "-")
+                       for g in given), code="BAD_OPTION", hint="--vel, --mach, --flow-rate veya --dp'den yalnızca birini verin.")
+    if not given:
+        raise CFDError("PREFLIGHT", "Sınır koşulu eksik.", code="BAD_OPTION",
+                       hint="--vel 2 | --mach 2 | --flow-rate 12lpm | --dp 250 seçeneklerinden birini verin.")
+    out = {"bc": "velocity", "vel": a.vel}
+    if a.mach is not None:
+        tmp = C.RunConfig(source="", fluid=a.fluid, t_in=a.t_in, p_op=a.p_op, gas_mw=a.gas_mw, gas_cp=a.gas_cp,
+                          model="compressible")
+        out["vel"] = float(a.mach) * PH.gas_props(tmp)["c"]
+    elif a.flow_rate:
+        q, kind = PH.parse_flow_rate(a.flow_rate)
+        out.update({"bc": "flow_rate", "flow_rate": q, "flow_rate_kind": kind, "vel": None})
+    elif a.dp is not None:
+        out.update({"bc": "pressure", "dp": float(a.dp), "vel": None})
+    return out
 
 
 def make_cfg(a, source: str, name: str | None, mode: str, param_value: str = "", keep_mesh: bool = True) -> C.RunConfig:
-    return C.RunConfig(source=source, vel=a.vel, flow=a.flow, flow_dir=a.flow_dir, fluid=a.fluid, rho=a.rho,
+    bc = bc_fields(a)
+    return C.RunConfig(source=source, flow=a.flow, flow_dir=a.flow_dir, fluid=a.fluid, rho=a.rho,
                        nu=a.nu, scale=a.scale, force_scale=a.force_scale, quality=a.quality, turb=a.turb,
                        iters=a.iters, cores=a.cores, timeout=resolve_timeout(a), inlet_dir=a.inlet_dir,
                        outlet_dir=a.outlet_dir, name=name, keep_mesh=keep_mesh, param_value=param_value,
                        mode=mode, force=a.force, extract_fluid=a.extract_fluid, simplify=a.simplify,
-                       simplify_size=a.simplify_size, mesh_parallel=a.mesh_parallel)
+                       simplify_size=a.simplify_size, mesh_parallel=a.mesh_parallel, **bc,
+                       dp_type=a.dp_type if bc["bc"] == "pressure" else "total",
+                       outlet_p=(a.outlet_p or "").strip(), model=a.model, t_in=a.t_in, p_op=a.p_op,
+                       wall_t=a.wall_t, wall_q=a.wall_q, gas_mw=a.gas_mw, gas_cp=a.gas_cp, gas_mu=a.gas_mu,
+                       gas_pr=a.gas_pr, transient=a.transient, end_time=a.end_time, max_co=a.max_co,
+                       rot_rpm=a.rot_rpm, rot_axis=a.rot_axis, rot_origin=a.rot_origin, rot_radius=a.rot_radius,
+                       rot_length=a.rot_length, quasi2d=a.quasi_2d,
+                       mesh_scale=float(getattr(a, "mesh_scale", 1.0) or 1.0))
 
 
 def resolve_timeout(a) -> float:
@@ -103,7 +167,8 @@ def resolve_timeout(a) -> float:
 # =============================================================================
 def transparency_box(cfg: C.RunConfig, meta: dict, plan: dict, name: str, h: str, cached: bool) -> str:
     rho, nu = cfg.resolved_rho(), cfg.resolved_nu()
-    phys = C.physics_values(meta, cfg)
+    phys = C.physics_values(meta, cfg, plan)
+    prof = phys["prof"]
     if cfg.flow == "external":
         geo = f"Aref {meta['aref_m2'] * 1e4:.4g} cm2 | Lref {meta['lref_m'] * 1e3:.4g} mm | akış {cfg.flow_dir}"
     else:
@@ -117,13 +182,29 @@ def transparency_box(cfg: C.RunConfig, meta: dict, plan: dict, name: str, h: str
     cores = C.resolve_cores(cfg.cores, plan["estimate"])
     par_mesh = "paralel" if C.use_parallel_mesh(cfg, plan, cores) else "seri"
     tc, tm, ts = (cfg.stage_timeout(s) for s in ("CAD", "MESH", "SOLVER"))
+    tv = PH.time_values(meta, cfg, prof, plan)
+    if prof["transient"]:
+        solver_txt = f"{prof['app']} t_son {tv['end_time']:.4g} s, maxCo {tv['max_co']:g}"
+    else:
+        solver_txt = ("potentialFoam+" if prof["potential"] else "") + f"{prof['app']} {cfg.iters} iter"
+    thermo = ""
+    if prof["compressible"]:
+        wall = (f"duvar T={cfg.wall_t:g} K" if cfg.wall_t is not None else
+                f"duvar q={cfg.wall_q:g} W/m2" if cfg.wall_q is not None else "adyabatik duvar")
+        thermo = f"\n| ISIL   : {prof['gas']['label']} | T_in={cfg.t_in:g} K | p_op={cfg.p_op:g} Pa | {wall} | Ma~{prof['mach']:.2f}"
+    rot = ""
+    if prof["rotating"]:
+        rv = PH.rotor_values(meta, cfg, plan)
+        rot = (f"\n| DÖNEN  : MRF {cfg.rot_rpm:g} dev/dk (omega {rv['omega']:.4g} rad/s) | eksen {C.vec(rv['axis'])} | "
+               f"r={rv['radius'] * 1e3:.4g} mm boy {rv['length'] * 1e3:.4g} mm")
     lines = [
         f"+-- CFD_ENGINE | vaka: {name} | imza {h} " + "-" * 20,
-        f"| FİZİK  : {cfg.flow} | {cfg.fluid} rho={rho:g} nu={nu:g} | {cfg.turb} | U={cfg.vel:g} m/s | Re={phys['reynolds']:,.0f}",
+        f"| FİZİK  : {cfg.flow} | {PH.model_label(prof)} | {cfg.fluid} rho={rho:.4g} nu={nu:.4g} | {cfg.turb} | "
+        f"{PH.bc_label(cfg)} | U_ref={phys['u_ref']:.4g} m/s | Re={phys['reynolds']:,.0f}{thermo}{rot}",
         f"| ÖLÇEK  : --scale {cfg.scale:g} | en uzun kenar {meta['longest_edge_m']:.4g} m | {geo}",
         f"| AĞ     : {cfg.quality} | arka plan {plan['n'][0]}x{plan['n'][1]}x{plan['n'][2]} | yüzey seviye "
         f"({plan['lmin']} {plan['lmax']}) | katman {'var' if plan['layers'] else 'yok'} | ~{plan['estimate'] / 1000:.0f}k hücre tahmini | snappy {par_mesh}",
-        f"| ÇÖZÜCÜ : potentialFoam+simpleFoam {cfg.iters} iter | {cores} çekirdek | timeout CAD {tc:.0f} / Mesh {tm:.0f} / Solver {ts:.0f} sn",
+        f"| ÇÖZÜCÜ : {solver_txt} | {cores} çekirdek | timeout CAD {tc:.0f} / Mesh {tm:.0f} / Solver {ts:.0f} sn",
         f"| ÇIKTI  : runs/{name}/report.html | önbellek: {'VAR (çözücü atlanacak)' if cached else 'yok'}",
         "+" + "-" * 70,
     ]
@@ -164,6 +245,11 @@ def run_one(cfg: C.RunConfig, lock: C.RunLock | None, dry_run: bool = False, qui
         else:
             case, meta = C.prepare_case(cfg, echo, lock)
         plan = C.plan_mesh(meta, cfg)
+        prof = PH.solver_profile(cfg, meta)
+        PH.validate_options(cfg, meta, prof)
+        if prof["notes"]:
+            meta.setdefault("notes", []).extend(prof["notes"])
+        cfg.model = prof["model"]  # 'auto' / ısıl geçiş çözüldü: rapor ve birim dönüşümleri tutarlı
         if not quiet_box or dry_run:
             echo(transparency_box(cfg, meta, plan, name, h, False))
         for n in meta.get("notes", []):
@@ -243,7 +329,25 @@ def print_result(s: dict, dt: float) -> None:
              f"kütle hatası %{R.fmt(m.get('mass_err_pct'), 2)}")
         if len(m.get("outlets", [])) > 1:
             echo("| Çıkışlar: " + ", ".join(f"{o['name']} %{o['share_pct']:.1f}" for o in m["outlets"]))
-    echo(f"| {m['mesh_cells']:,} hücre | {m['iterations']} iter ({'yakınsadı' if m['converged'] else 'iter sınırı'}) "
+    extra = []
+    if m.get("mass_flow_kgs") is not None and m.get("model", "incompressible") != "incompressible" \
+            and s["settings"]["flow"] == "internal":
+        extra.append(f"m = {R.fmt(m['mass_flow_kgs'], 4, 'kg/s')}")
+    if m.get("t_out_k") is not None:
+        extra.append(f"T_çıkış = {R.fmt(m['t_out_k'], 5, 'K')} (dT {R.fmt(m.get('dt_k'), 3, 'K')})")
+    if m.get("heat_w") is not None and abs(m["heat_w"]) > 1e-9:
+        extra.append(f"Q_duvar = {R.fmt(m['heat_w'], 4, 'W')}")
+    if m.get("mach_max") is not None:
+        extra.append(f"max Ma = {R.fmt(m['mach_max'], 3)}")
+    if m.get("strouhal") is not None:
+        extra.append(f"St = {R.fmt(m['strouhal'], 4)} | Cl_rms = {R.fmt(m.get('cl_rms'), 3)}")
+    if m.get("torque_nm") is not None:
+        extra.append(f"tork = {R.fmt(m['torque_nm'], 4, 'N m')} | mil gücü = {R.fmt(m.get('shaft_power_w'), 4, 'W')}")
+    if extra:
+        echo("| " + " | ".join(extra))
+    steps = (f"{m['iterations']} zaman adımı, t = {R.fmt(m.get('time_end_s'), 4, 's')}" if m.get("transient") else
+             f"{m['iterations']} iter ({'yakınsadı' if m['converged'] else 'iter sınırı'})")
+    echo(f"| {m['mesh_cells']:,} hücre | {steps} "
          f"| {dt:.0f} sn | runs/{s['case_name']}/report.html")
     for w in s["warnings"]:
         echo(f"| [UYARI] {w}")
@@ -253,7 +357,48 @@ def print_result(s: dict, dt: float) -> None:
 # =============================================================================
 # komutlar
 # =============================================================================
+def cmd_mesh_study(a) -> int:
+    """3 ağ (kaba/orta/ince) + GCI raporu: runs/<vaka>_mesh_study.html."""
+    from core import meshstudy as MS
+    base = C.safe_name(a.name or Path(a.source).stem)
+    levels = ("kaba", "orta", "ince")
+    runs = []
+    key, label = ("cd", "Cd") if a.flow == "external" else ("delta_p_total_pa", "dP_total [Pa]")
+    if a.metric:
+        key, label = a.metric, a.metric
+    with C.RunLock(wait_s=a.wait) as lock:
+        for lvl, sc in zip(levels, MS.SCALES):
+            echo(f"\n[MESH-STUDY {levels.index(lvl) + 1}/3] {lvl} ağ (hücre boyutu x{sc:g})")
+            a.mesh_scale = sc
+            cfg = make_cfg(a, a.source, f"{base}_ms_{lvl}", "run", keep_mesh=False)
+            try:
+                s = run_one(cfg, lock, quiet_box=lvl != "kaba")
+            except KeyboardInterrupt:
+                echo("[MESH-STUDY] kullanıcı durdurdu")
+                break
+            v = (s or {}).get("metrics", {}).get(key)
+            runs.append({"level": lvl, "scale": sc, "cells": (s or {}).get("metrics", {}).get("mesh_cells"),
+                         "value": v, "case": cfg.name if s else None, "status": "OK" if s else "FAILED"})
+    ok = [r for r in runs if r["status"] == "OK" and isinstance(r["value"], (int, float))]
+    g = None
+    if len(ok) == 3:
+        g = MS.gci([ok[2]["value"], ok[1]["value"], ok[0]["value"]], [ok[2]["cells"], ok[1]["cells"], ok[0]["cells"]])
+    out = MS.write_report(C.runs_dir() / f"{base}_mesh_study.html", base, key, label, runs, g)
+    echo("\n+-- AĞ BAĞIMSIZLIĞI ÖZETİ " + "-" * 45)
+    for r in runs:
+        echo(f"| {r['level']:5s} x{r['scale']:<4g} {R.fmt(r['cells']):>10s} hücre | {label} = {R.fmt(r['value'], 5)}")
+    if g:
+        echo(f"| {g['type']} | p = {R.fmt(g.get('p'), 3)} | ekstrapolasyon = {R.fmt(g.get('f_ext'), 5)} | "
+             f"GCI_ince = %{R.fmt(g.get('gci_fine_pct'), 3)}")
+        echo(f"| KARAR: {MS.verdict(g)}")
+    echo(f"| Rapor: runs/{out.name}")
+    echo("+" + "-" * 70)
+    return 0 if g else 1
+
+
 def cmd_run(a) -> int:
+    if getattr(a, "mesh_study", False):
+        return cmd_mesh_study(a)
     cfg = make_cfg(a, a.source, a.name, "run", keep_mesh=True)
     if a.dry_run or a.preview_out:
         s = run_one(cfg, None, dry_run=True, preview_out=a.preview_out)
@@ -628,6 +773,64 @@ def cmd_export3d(a) -> int:
     return 0
 
 
+def cmd_validate(a) -> int:
+    """Doğrulama paketi: analitik/deneysel referanslara karşı sapma raporu (runs/validation_report.html)."""
+    from core import validation as V
+    allc = V.cases()
+    if a.cases:
+        want = [c.strip() for c in a.cases.split(",") if c.strip()]
+        bad = [w for w in want if w not in {c["name"] for c in allc}]
+        if bad:
+            echo(f"[HATA] Bilinmeyen vaka: {', '.join(bad)}. Mevcut: {', '.join(c['name'] for c in allc)}")
+            return 2
+        sel = [c for c in allc if c["name"] in want]
+        suite = "seçili"
+    else:
+        sel = [c for c in allc if c["quick"]] if a.quick else allc
+        suite = "hızlı" if a.quick else "tam"
+    echo(f"[VALIDATE] {len(sel)} vaka ({suite} paket): " + ", ".join(c["name"] for c in sel))
+    V.ensure_geometries()
+    rows, meta = [], {"timestamp": time.strftime("%Y-%m-%d %H:%M:%S"), "suite": suite, "cases": {}}
+    with C.RunLock(wait_s=a.wait) as lock:
+        for i, c in enumerate(sel, 1):
+            echo(f"\n[VALIDATE {i}/{len(sel)}] {c['name']}")
+            kw = dict(c["cfg"])
+            mach = kw.pop("mach", None)
+            if mach:
+                tmp = C.RunConfig(source="", fluid=kw.get("fluid", "air"), model="compressible")
+                kw["vel"] = mach * PH.gas_props(tmp)["c"]
+            if a.quality:
+                kw["quality"] = a.quality
+            if a.cores:
+                kw["cores"] = a.cores
+            cfg = C.RunConfig(name=f"val_{c['name']}", force=a.force, **kw)
+            t0 = time.time()
+            try:
+                s = run_one(cfg, lock, quiet_box=False)
+            except KeyboardInterrupt:
+                echo("[VALIDATE] kullanıcı durdurdu")
+                break
+            d = C.runs_dir() / cfg.name
+            r = c["eval"](s, d if s else None)
+            rows += r
+            meta["cases"][c["name"]] = {"status": "OK" if s else "FAILED", "seconds": time.time() - t0,
+                                        "cells": (s or {}).get("metrics", {}).get("mesh_cells"),
+                                        "case_dir": f"runs/{cfg.name}" if s else None}
+            for row in r:
+                dev = "-" if row["dev_pct"] is None else f"{row['dev_pct']:+.2f}%"
+                echo(f"  [{row['status']}] {row['metric']}: CFD {R.fmt(row['cfd'], 4)} | ref {R.fmt(row['ref'], 4)} "
+                     f"| sapma {dev} (tol ±{row['tol_pct']:g}%)")
+    out = V.write_report(C.runs_dir() / "validation_report.html", rows, meta)
+    n_pass = sum(r["status"] == "PASS" for r in rows)
+    echo("\n+-- DOĞRULAMA ÖZETİ " + "-" * 51)
+    for row in rows:
+        dev = "-" if row["dev_pct"] is None else f"{row['dev_pct']:+.2f}%"
+        echo(f"| {row['status']:4s} {row['case']:15s} {row['metric'][:38]:38s} {dev:>9s}")
+    echo(f"| {n_pass}/{len(rows)} ölçüt geçti | Rapor: runs/{out.name}")
+    echo("+" + "-" * 70)
+    return 0 if rows and n_pass == len(rows) else 1
+
+
 def _du(p: Path) -> int:
     if p.is_file():
         return p.stat().st_size
@@ -645,6 +848,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--name", help="Vaka adı (varsayılan: dosya adı)")
     p.add_argument("--dry-run", action="store_true", help="Yalnızca ön uçuş doğrulaması (PREFLIGHT)")
     p.add_argument("--preview-out", help="Ön uçuş + 3B önizleme verisini (.npz) bu dosyaya yaz (--dry-run içerir)")
+    p.add_argument("--mesh-study", action="store_true",
+                   help="Ağ bağımsızlığı: 3 ağ (hücre x1.96/1.4/1.0) + GCI raporu (runs/<vaka>_mesh_study.html)")
+    p.add_argument("--metric", help="Ağ çalışmasında izlenecek metrik (varsayılan: iç dP_total, dış cd; "
+                                    "ör. mass_flow_kgs, t_out_k, torque_nm, strouhal)")
 
     for nm, hlp in (("opt", "Gürültü korumalı hibrit optimizasyon"), ("sweep", "Parametre taraması")):
         p = sub.add_parser(nm, help=hlp)
@@ -671,6 +878,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("target", help="runs/ altındaki vaka adı/klasörü veya .npz (sonuç ya da önizleme)")
     p.add_argument("--field", choices=["U", "p", "all"], default="all", help="Renk alanı")
     p.add_argument("--out", help="Çıktı HTML (tek alan için)")
+
+    p = sub.add_parser("validate", help="Doğrulama paketi (analitik/deneysel referans sapma raporu)")
+    p.add_argument("--quick", action="store_true", help="Hızlı paket: laminer boru, debi/basınç BC, ısı dengesi (~3 dk)")
+    p.add_argument("--cases", help="Seçili vakalar (virgüllü): pipe_laminar,bc_flow_rate,bc_pressure,heat_balance,"
+                                   "pipe_turbulent,sphere_cd,cone_mach2,cylinder_re100,rotating_sphere")
+    p.add_argument("--quality", choices=list(C.QUALITY), help="Tüm vakalarda ağ kalitesini ez")
+    p.add_argument("--cores", help="Çekirdek sayısı (varsayılan auto)")
+    p.add_argument("--force", action="store_true", help="Önbelleği yok say")
+    p.add_argument("--wait", type=float, default=0.0)
 
     p = sub.add_parser("clean", help="Disk ve önbellek temizliği")
     p.add_argument("--days", type=float, default=7, help="Bu günden eski vakaların ağır klasörlerini sil")
@@ -709,7 +925,7 @@ def main(argv=None) -> int:
         C.sweep_orphans()
     try:
         return {"run": cmd_run, "opt": cmd_opt, "sweep": cmd_sweep, "compare": cmd_compare,
-                "export3d": cmd_export3d, "clean": cmd_clean}[args.cmd](args)
+                "export3d": cmd_export3d, "clean": cmd_clean, "validate": cmd_validate}[args.cmd](args)
     except CFDError as err:
         echo(R.error_digest(err, getattr(args, "name", None) or "-"))
         return 1

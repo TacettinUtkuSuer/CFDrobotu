@@ -1,0 +1,17 @@
+    MachNo
+    {
+        type            MachNo;
+        libs            (fieldFunctionObjects);
+        executeControl  timeStep;
+        writeControl    writeTime;
+        log             false;
+    }
+    minMaxMa
+    {
+        type            fieldMinMax;
+        libs            (fieldFunctionObjects);
+        mode            magnitude;
+        fields          (Ma);
+        writeControl    timeStep;
+        log             true;
+    }

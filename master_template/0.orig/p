@@ -12,21 +12,21 @@ FoamFile
 }
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
-// Kinematik basinc (p/rho) [m2/s2]; raporda rho ile carpilip Pa'ya cevrilir.
-dimensions      [0 2 -2 0 0 0 0];
+// Sikistirilamaz: kinematik basinc (p/rho) [m2/s2], raporda rho ile carpilir.
+// Sikistirilabilir: mutlak basinc [Pa].
+dimensions      {{P_DIMS}};
 
-internalField   uniform 0;
+internalField   uniform {{P_INIT}};
 
 boundaryField
 {
     "inlet.*"
     {
-        type            zeroGradient;
+{{P_INLET_BC}}
     }
     "outlet.*"
     {
-        type            fixedValue;
-        value           uniform 0;
+{{P_OUTLET_BC}}
     }
     "(wall|body).*"
     {
@@ -36,6 +36,7 @@ boundaryField
     {
         type            slip;
     }
+{{P_PATCH_BC}}
 }
 
 // ************************************************************************* //

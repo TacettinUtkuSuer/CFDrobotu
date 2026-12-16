@@ -4,12 +4,15 @@ Windows: `cfd.bat ...`  |  Docker içi / Linux: `python cfd_tool.py ...`  |  Yol
 
 ## run — tekli analiz (varsayılan kalite: medium)
 ```
-cfd.bat run <dosya.step|klasör> --vel <m/s> [--flow internal|external] [--flow-dir +x] [--fluid air|water]
+cfd.bat run <dosya.step|klasör> (--vel <m/s> | --mach M | --flow-rate Q | --dp Pa) [--outlet-p ...]
+        [--flow internal|external] [--flow-dir +x] [--fluid air|water|n2|co2|he|...] [--model auto|...]
         [--rho R] [--nu NU] [--scale 0.001] [--force-scale] [--quality fast|medium|fine]
-        [--turb kOmegaSST|kEpsilon|laminar] [--iter 500] [--cores auto] [--timeout 300]
+        [--turb kOmegaSST|kEpsilon|laminar|inviscid] [--iter 500] [--cores auto] [--timeout 300]
         [--inlet-dir -x] [--outlet-dir +x|+y,-y] [--name ad] [--dry-run] [--force] [--wait sn]
         [--extract-fluid auto|on|off] [--preview-out onizleme.npz]
         [--simplify off|auto|full] [--simplify-size mm] [--mesh-parallel auto|on|off]
+        [--t-in K] [--p-op Pa] [--wall-t K | --wall-q W/m2] [--transient] [--end-time s] [--max-co C]
+        [--rpm N --rot-axis x] [--quasi-2d] [--mesh-study [--metric m]]
 ```
 - `--dry-run`: ~2 sn ön kontrol (kapalı katı, birim, yamalar, locationInMesh, OpenFOAM) -> `PREFLIGHT OK`.
 - Aynı geometri + aynı parametre daha önce `OK` çözüldüyse sonuç önbellekten gelir (`--force` ezer).
@@ -30,6 +33,56 @@ cfd.bat run <dosya.step|klasör> --vel <m/s> [--flow internal|external] [--flow-
   (`CFD_MAX_CORES` ortam değişkeniyle değiştirilir). Küçük ağda fazla çekirdek MPI yüküyle yavaşlatır.
 - `--preview-out X.npz`: kilitsiz ön kontrol + 3B önizleme verisi (çalışan analizi beklemez).
 - Her başarılı koşum `runs/<vaka>/view3d.npz` yazar (duvar basıncı, 3 merkez kesit, akım çizgileri).
+
+## Sınır koşulu (tam olarak BİRİ zorunlu)
+| bayrak | anlamı | örnek |
+|--------|--------|-------|
+| `--vel 2` | giriş / serbest akış hızı [m/s] | iç ve dış akış |
+| `--mach 2` | Ma x ses hızı(T_in) | dış akış, yüksek hız |
+| `--flow-rate 12lpm` | giriş debisi; birden çok girişte alanla bölünür. Birim: `lpm`, `lps`, `m3/s`, `m3/h`, `kg/s`, `kg/h` (birimsiz = m3/s) | yalnızca iç akış |
+| `--dp 250` | giriş TOPLAM basıncı - çıkış basıncı [Pa] (`--dp-type static`: statik basınç farkı); debi sonuçtur | yalnızca iç akış |
+- `--outlet-p outlet_1=300,outlet_2=0` (veya tek değer `--outlet-p 500`): çıkış gösterge basınçları [Pa]. Verilmeyen çıkış 0.
+  Farklı çıkış basınçlarında ters akış olabilir (BACKFLOW uyarısı) — bu gerçek fiziktir.
+- Sıkıştırılabilirde basınçlar gösterge (gauge) verilir, çözücüye `--p-op` (mutlak çalışma basıncı, varsayılan 101325) eklenir.
+
+## Fizik modeli (`--model`)
+| model | çözücü (kararlı / zamana bağlı) | ne zaman |
+|-------|----------------------------------|----------|
+| `incompressible` (varsayılan) | simpleFoam / pimpleFoam | Ma < 0.3, sıvılar, ısı yok |
+| `compressible` | rhoSimpleFoam / rhoPimpleFoam (ideal gaz; su için rhoConst) | 0.3 < Ma < 0.7, ısı transferi, yoğunluk değişimi |
+| `highmach` | rhoCentralFoam (Kurganov, daima zamana bağlı) | transonik / süpersonik, şok |
+| `auto` | Mach'a göre seçer; duvar ısıl koşulu -> compressible (`MODEL_AUTO` notu) | emin değilseniz |
+- Gazlar: `--fluid air|n2|o2|co2|he|h2|ch4|ar|water`; özel gaz `--gas-mw --gas-cp --gas-mu --gas-pr`.
+- `--t-in 293.15` giriş sıcaklığı [K], `--p-op 101325` çalışma basıncı [Pa].
+- Isı: `--wall-t 350` (sabit duvar sıcaklığı) veya `--wall-q 2000` (W/m2, pozitif = akışkana). Rapor: T_out,
+  duvar ısısı ve enerji dengesi (ṁ·cp·ΔT, `ENERGY_BALANCE`).
+- `--turb inviscid`: sürtünmesiz (Euler) — şok/sıkıştırılabilirlik doğrulamasında.
+
+## Zamana bağlı (`--transient`)
+`--end-time` (varsayılan: dış akış 100·Lref/U, iç akış 5 geçiş süresi), `--max-co 0.9` (uyarlanır Δt).
+Raporlanan değerler son yarının ortalamasıdır (fieldAverage); Cl salınımından Strouhal sayısı (FFT) ve Cl rms.
+`--quasi-2d`: dış akışta silindir/kanat gibi uzun cisim için ince açıklıklı (0.5·D) kayma duvarlı tünel;
+Aref = D·açıklık (`QUASI_2D` notu). Girdap kopması (Re 50-200) için laminer + transient önerilir.
+
+## Dönen parça (MRF, `--rpm`)
+`--rpm 3000 [--rot-axis x] [--rot-origin 0,0,0] [--rot-radius 25] [--rot-length 40]` (model birimi, mm).
+Varsayılan eksen = akış yönü, merkez = sınır kutusu merkezi, yarıçap parçayı kapsar. Dönen silindir içindeki
+duvarlar `body_rotor` olur: tork [N·m] ve mil gücü [W] raporlanır. highmach ile kullanılamaz (BAD_OPTION).
+Yön sağ el kuralıdır (eksen yönünde başparmak).
+
+## Ağ bağımsızlığı (`run ... --mesh-study`)
+Aynı ayarlarla kaba/orta/ince (taban hücre ölçeği 1.96/1.4/1.0) üç ağ çözülür; Celik (2008) GCI ile gözlenen
+mertebe p, Richardson ekstrapolasyonu ve GCI_ince [%] hesaplanır. `--metric delta_p_total_pa|cd|...` izlenen
+metrik. Çıktı: `runs/<vaka>_mesh_study.html` + `.json`. GCI < %5 -> ağdan bağımsız kabul edilir.
+
+## validate — çözücü doğrulama paketi
+```
+cfd.bat validate --quick            (~3 dk: laminer boru, debi BC, basınç BC, ısı dengesi)
+cfd.bat validate                    (tam: + türbülanslı boru, küre Cd, Mach 2 koni, silindir Re100, dönen küre MRF)
+cfd.bat validate --cases sphere_cd,cone_mach2 [--force] [--cores 4]
+```
+Her vaka analitik/deneysel referansla kıyaslanır, sapma ve tolerans `runs/validation_report.html` (+ `.json`)
+içinde verilir. Ayrıntı: docs/04_VALIDATION.md.
 
 ## opt — hibrit optimizasyon (varsayılan kalite: fast)
 ```

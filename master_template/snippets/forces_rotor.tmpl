@@ -1,0 +1,12 @@
+    forces_rotor
+    {
+        type            forces;
+        libs            (forces);
+        writeControl    timeStep;
+        writeInterval   1;
+        log             false;
+        patches         ({{ROTOR_PATCH}});
+{{FORCE_RHO}}
+        pRef            {{P_REF}};
+        CofR            {{COFR}};
+    }

@@ -1,0 +1,27 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| CFD_ENGINE master_template - OpenFOAM ESI v2406                            |
+| setup_tool.py uretir; yer tutucu alanlari core/cfd.py doldurur           |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    location    "constant";
+    object      MRFProperties;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+// Donen referans cercevesi (MRF): silindirik bolge topoSet ile 'rotor' hucre bolgesi olarak uretilir.
+// Bolge icindeki duvar yuzleri ({{ROTOR_PATCH}}) bolgeyle birlikte doner; disindakiler duragandir.
+MRF1
+{
+    cellZone        rotor;
+    active          yes;
+    nonRotatingPatches ();
+    origin          {{ROT_ORIGIN}};
+    axis            {{ROT_AXIS}};
+    omega           {{ROT_OMEGA}};
+}
+
+// ************************************************************************* //
