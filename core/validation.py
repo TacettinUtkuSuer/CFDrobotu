@@ -451,7 +451,16 @@ def _dev(r: dict) -> str:
 
 
 def write_report(out: Path, rows: list[dict], meta: dict) -> Path:
+    """Kümülatif rapor: bu koşuda olmayan vakaların son sonuçları önceki JSON'dan korunur (güven puanı bunu okur)."""
     from core.report import CSS, fmt
+    try:
+        old = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
+        now = {r["case"] for r in rows} | set(meta.get("cases", {}))
+        rows = [r for r in old.get("rows", []) if r["case"] not in now] + rows
+        meta = {**meta, "cases": {**{k: v for k, v in old.get("cases", {}).items() if k not in now},
+                                  **meta.get("cases", {})}}
+    except (OSError, ValueError, KeyError):
+        pass
     n_pass = sum(r["status"] == "PASS" for r in rows)
     body = "".join(
         f"<tr><td>{html.escape(r['case'])}</td><td>{html.escape(r['metric'])}</td>"

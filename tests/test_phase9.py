@@ -155,3 +155,92 @@ class TestSteadyTemperatureWarning(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ----------------------------------------------------------------------------- G4: iş akışı
+import cfd_tool as T  # noqa: E402
+from core import advisor as AD  # noqa: E402
+from core import export as EX  # noqa: E402
+from core import presets as PS  # noqa: E402
+
+
+class TestAdvisor(unittest.TestCase):
+    def test_regimes(self):
+        m = internal_meta()
+        cfg = C.RunConfig(source="", vel=1, turb="kOmegaSST")
+        adv = AD.pre_advice(cfg, m, {"model": "incompressible", "mach": 0.01}, 800)
+        self.assertTrue(any("laminar" in a for a in adv))
+        cfg = C.RunConfig(source="", vel=150, turb="laminar")
+        adv = AD.pre_advice(cfg, m, {"model": "incompressible", "mach": 0.45}, 9000)
+        self.assertTrue(any("kOmegaSST" in a for a in adv))
+        self.assertTrue(any("compressible" in a for a in adv))
+
+    def test_quasi2d_hint(self):
+        me = {"bbox_min": [-5, -5, -40], "bbox_max": [5, 5, 40], "flow_dir": [1, 0, 0]}
+        cfg = C.RunConfig(source="", vel=1, flow="external", turb="laminar", transient=True)
+        adv = AD.pre_advice(cfg, me, {"model": "incompressible", "mach": 0.0}, 100)
+        self.assertTrue(any("--quasi-2d" in a for a in adv))
+
+
+class TestPresets(unittest.TestCase):
+    def test_defaults_and_override(self):
+        a = T.parse_with_preset(["run", "x.step", "--preset", "su-borusu", "--flow-rate", "30lpm"])
+        self.assertEqual((a.fluid, a.turb, a.roughness), ("water", "kEpsilon", 0.045))
+        a = T.parse_with_preset(["run", "x.step", "--preset=su-borusu", "--turb", "kOmegaSST", "--vel", "1"])
+        self.assertEqual(a.turb, "kOmegaSST")
+        a = T.parse_with_preset(["run", "x.step", "--preset", "girdap", "--vel", "0.1"])
+        self.assertTrue(a.transient and a.quasi_2d and a.flow == "external")
+        self.assertIn("isi-esanjoru", PS.listing())
+
+
+class TestBatch(unittest.TestCase):
+    def test_rows_and_argv(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "g.step").write_text("x")
+        f = d / "v.csv"
+        f.write_text("# yorum\nname;source;vel;transient;inlet-dir;preset\nA;g.step;2;evet;-x;girdap\n", encoding="utf-8")
+        rows = T.batch_rows(f)
+        self.assertEqual(rows[0]["inlet_dir"], "-x")
+        store = {x.dest for x in T._subparser(T.build_parser(), "run")._actions
+                 if x.__class__.__name__ == "_StoreTrueAction"}
+        name, argv = T.batch_argv(rows[0], d, store)
+        self.assertEqual(name, "A")
+        self.assertIn("--transient", argv)
+        self.assertIn("--inlet-dir=-x", argv)
+        ns = T.parse_with_preset(argv)
+        self.assertEqual(ns.source, str(d / "g.step"))
+        self.assertEqual(ns.vel, 2.0)
+        self.assertTrue(ns.quasi_2d)
+
+
+class TestConfidenceAndExport(unittest.TestCase):
+    def _s(self, warnings, quality="medium"):
+        return {"case_name": "c", "timestamp": "t", "run_hash": "abcdef0123456789", "warnings": warnings,
+                "settings": {"flow": "internal", "model": "incompressible", "turb": "laminar", "quality": quality,
+                             "fluid": "air", "bc_detail": "U 1 m/s"},
+                "metrics": {"delta_p_total_pa": 12.5, "mesh_cells": 1000, "outlets": [
+                    {"name": "outlet", "flow_lpm": 1, "share_pct": 100, "backflow_pct": 0}]},
+                "mesh": {"cells": 1000}, "images": {}, "advice": ["deneme"]}
+
+    def test_score(self):
+        runs = Path(tempfile.mkdtemp())
+        c = R.confidence(self._s([]), runs)
+        self.assertEqual((c["score"], c["level"]), (90, "Yüksek"))    # -5 kalite, -5 doğrulanmamış
+        (runs / "validation_report.json").write_text(
+            '{"rows": [{"case": "pipe_laminar", "status": "PASS"}]}', encoding="utf-8")
+        self.assertEqual(R.confidence(self._s([]), runs)["score"], 100)
+        bad = R.confidence(self._s(["CONVERGENCE: a", "CONVERGENCE: b", "MASS_BALANCE: c"], "fast"), runs)
+        self.assertEqual(bad["score"], 100 - 20 - 20 - 15 + 5)
+        self.assertEqual(bad["level"], "Orta")
+
+    def test_xlsx_roundtrip_and_pdf(self):
+        d = Path(tempfile.mkdtemp())
+        s = self._s(["YPLUS: x"])
+        s["confidence"] = R.confidence(s, d)
+        out = EX.write_xlsx(d / "a.xlsx", EX.case_sheets(s))
+        rows = EX.read_xlsx_rows(out)
+        self.assertEqual(rows[1], ["vaka", "c"])
+        self.assertIn(["imza", "abcdef0123456789"], rows)  # 16 karakterlik imza metin kalır
+        self.assertIn(["delta_p_total_pa", "12.5"], rows)
+        pdf = EX.write_pdf(d / "a.pdf", s)
+        self.assertTrue(pdf.read_bytes().startswith(b"%PDF"))

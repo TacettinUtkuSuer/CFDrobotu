@@ -1,0 +1,6 @@
+# Toplu vaka örneği: cfd.bat batch docs/ornek_vakalar.csv
+# Sütunlar CLI seçenek adlarıdır (--vel -> vel). Bayraklar (transient, quasi-2d, force) için 1/true/evet.
+name,source,vel,flow_rate,quality,turb,preset,flow
+b_boru_2ms,geometries/test_pipe_internal.step,2,,fast,,,
+b_boru_30lpm,geometries/test_pipe_internal.step,,30lpm,fast,kEpsilon,su-borusu,
+b_hatali,geometries/yok.step,2,,fast,,,

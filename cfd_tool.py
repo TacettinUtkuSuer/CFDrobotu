@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CFD_ENGINE ana CLI: run | opt | sweep | compare | export3d | clean
+"""CFD_ENGINE ana CLI: run | opt | sweep | batch | compare | export | export3d | presets | validate | clean
 
 Örnekler:
   python cfd_tool.py run geometries/test_pipe_internal.step --vel 2
@@ -11,6 +11,9 @@
   python cfd_tool.py run geometries/test_pipe_internal.step --vel 2 --preview-out runs/_ui/onizleme.npz
   python cfd_tool.py export3d test_pipe_internal
   python cfd_tool.py compare pipe_a pipe_b
+  python cfd_tool.py run geometries/kanal.step --preset su-borusu --flow-rate 30lpm
+  python cfd_tool.py batch vakalar.csv
+  python cfd_tool.py export test_pipe_internal --pdf --xlsx
   python cfd_tool.py clean --days 7
 """
 from __future__ import annotations
@@ -30,7 +33,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from core import (ROOT, RUNS_DIR, STOP_EVENT, WORK_ROOT, CFDError, install_signal_handlers,  # noqa: E402
                   kill_all_active)
+from core import advisor as AD  # noqa: E402
 from core import cfd as C  # noqa: E402
+from core import presets as PS  # noqa: E402
 from core import physics as PH  # noqa: E402
 from core import report as R  # noqa: E402
 
@@ -55,6 +60,8 @@ def echo(msg: str = "") -> None:
 # ortak argüman tanımları
 # =============================================================================
 def add_physics_args(p: argparse.ArgumentParser, quality_default: str) -> None:
+    p.add_argument("--preset", choices=PS.names(),
+                   help="Hazır ayar (uygulama türü varsayılanları; açık bayraklar ezer). Liste: cfd_tool presets")
     g = p.add_argument_group("sınır koşulları (birini seçin)")
     g.add_argument("--vel", type=float, help="Giriş / serbest akış hızı [m/s]")
     g.add_argument("--mach", type=float, help="Serbest akış / giriş Mach sayısı (hız = Ma x ses hızı(T_in))")
@@ -262,6 +269,8 @@ def run_one(cfg: C.RunConfig, lock: C.RunLock | None, dry_run: bool = False, qui
         if cached:
             s = json.loads((runs / cached["case_name"] / "summary.json").read_text(encoding="utf-8"))
             echo(f"[CACHE] {name}: aynı geometri+parametre (imza {h}) daha önce çözüldü -> runs/{cached['case_name']}/")
+            if "confidence" not in s:  # eski özet: güven puanını şimdi hesapla
+                s["confidence"] = R.confidence(s, runs)
             return s
         if not dry_run:
             check_openfoam()
@@ -278,6 +287,10 @@ def run_one(cfg: C.RunConfig, lock: C.RunLock | None, dry_run: bool = False, qui
         cfg.model = prof["model"]  # 'auto' / ısıl geçiş çözüldü: rapor ve birim dönüşümleri tutarlı
         if not quiet_box or dry_run:
             echo(transparency_box(cfg, meta, plan, name, h, False))
+        advice = AD.pre_advice(cfg, meta, prof, C.physics_values(meta, cfg, plan)["reynolds"], plan)
+        if not quiet_box or dry_run:
+            for t in advice:
+                echo(f"[TAVSİYE] {t}")
         for n in meta.get("notes", []):
             echo(f"[INFO] {n}")
         for w in meta.get("warnings", []) + plan["warnings"]:
@@ -289,7 +302,7 @@ def run_one(cfg: C.RunConfig, lock: C.RunLock | None, dry_run: bool = False, qui
                  f"locationInMesh: doğrulandı | yamalar: {', '.join(meta['patches'])} | OpenFOAM: {of}")
             if preview_out:
                 echo(f"[OK] 3B önizleme verisi: {preview_out}")
-            return {"preflight": True, "meta": meta}
+            return {"preflight": True, "meta": meta, "advice": advice}
         res = C.run_prepared(cfg, case, meta, echo)
         echo("  [REPORT] metrikler, sağlık denetimleri, grafikler")
         m = R.collect_metrics(res, cfg)
@@ -302,7 +315,8 @@ def run_one(cfg: C.RunConfig, lock: C.RunLock | None, dry_run: bool = False, qui
         verr = R.view3d_data(res.case_dir, meta, cfg, dest / "view3d.npz", timeout=90)
         if verr:
             echo(f"[WARN] Etkileşimli 3B sonuç verisi atlandı: {verr}")
-        s = R.build_summary(name, cfg, res, m, warnings, plots, slices, serr, h)
+        advice += AD.post_advice(m, warnings, cfg)
+        s = R.build_summary(name, cfg, res, m, warnings, plots, slices, serr, h, advice=advice, runs=runs)
         C.finalize_case(res, dest, keep_mesh=cfg.keep_mesh)
         (dest / "error.json").unlink(missing_ok=True)
         R.write_report(dest, s)
@@ -377,6 +391,9 @@ def print_result(s: dict, dt: float) -> None:
          f"| {dt:.0f} sn | runs/{s['case_name']}/report.html")
     for w in s["warnings"]:
         echo(f"| [UYARI] {w}")
+    cf = s.get("confidence")
+    if cf:
+        echo(f"| GÜVEN: {cf['score']}/100 ({cf['level']}) | " + " | ".join(cf["reasons"]))
     echo("+" + "-" * 70)
 
 
@@ -719,6 +736,195 @@ def cmd_sweep(a) -> int:
     return 0 if done else 1
 
 
+# =============================================================================
+# toplu vaka (CSV)
+# =============================================================================
+TRUE_SET = {"1", "true", "evet", "yes", "on", "x"}
+
+
+def batch_rows(path: Path) -> list[dict]:
+    """CSV (virgül veya noktalı virgül ayraçlı, # yorum satırı). Sütunlar: name, source + CLI seçenek adları."""
+    import csv
+    text = path.read_text(encoding="utf-8-sig")
+    lines = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    if not lines:
+        return []
+    delim = ";" if lines[0].count(";") > lines[0].count(",") else ","
+    rows = []
+    for r in csv.DictReader(lines, delimiter=delim):
+        rows.append({(k or "").strip().lstrip("-").replace("-", "_").lower(): (v or "").strip() for k, v in r.items()})
+    return rows
+
+
+def batch_argv(row: dict, csv_dir: Path, store_true: set[str]) -> tuple[str, list[str]]:
+    src = row.get("source") or row.get("file") or row.get("dosya") or ""
+    if not src:
+        raise ValueError("'source' sütunu boş")
+    sp = Path(src)
+    if not sp.is_absolute() and not (ROOT / sp).exists() and (csv_dir / sp).exists():
+        src = str(csv_dir / sp)
+    name = row.get("name") or row.get("ad") or Path(src).stem
+    argv = ["run", src, f"--name={C.safe_name(name)}"]
+    for k, v in row.items():
+        if k in ("source", "file", "dosya", "name", "ad", "") or v == "":
+            continue
+        opt = "--" + k.replace("_", "-")
+        if k in store_true:
+            if v.lower() in TRUE_SET:
+                argv.append(opt)
+        else:
+            argv.append(f"{opt}={v}")
+    return name, argv
+
+
+def cmd_batch(a) -> int:
+    """CSV'deki her satır bir 'run' vakası; paralel çözülür, toplu tablo + kıyaslama + Excel üretilir."""
+    path = Path(a.csv)
+    if not path.exists():
+        echo(R.error_digest(CFDError("PREFLIGHT", f"CSV bulunamadı: {path}", code="NO_INPUT",
+                                     hint="Örnek: docs/ornek_vakalar.csv"), path.name))
+        return 1
+    rows = batch_rows(path)
+    if not rows:
+        echo("[HATA] CSV'de vaka satırı yok.")
+        return 2
+    parser = build_parser()
+    run_p = _subparser(parser, "run")
+    store_true = {x.dest for x in run_p._actions if isinstance(x, argparse._StoreTrueAction)}
+    jobs = []
+    for i, row in enumerate(rows, 1):
+        try:
+            name, argv = batch_argv(row, path.parent, store_true)
+            if a.force and "--force" not in argv:
+                argv.append("--force")
+            ns = parse_with_preset(argv)
+            cfg = make_cfg(ns, ns.source, ns.name, "batch", keep_mesh=a.keep_mesh)
+            jobs.append((name, cfg, None))
+        except (ValueError, CFDError, SystemExit) as e:
+            msg = e.reason if isinstance(e, CFDError) else ("geçersiz seçenek (yukarıdaki argparse iletisine bakın)"
+                                                            if isinstance(e, SystemExit) else str(e))
+            echo(f"[BATCH] satır {i}: atlandı -> {msg}")
+            jobs.append((row.get("name") or f"satir{i}", None, msg))
+    base = C.safe_name(a.name or path.stem)
+    qual = "fine" if any(c and c.quality == "fine" for _, c, _ in jobs) else \
+        "medium" if any(c and c.quality == "medium" for _, c, _ in jobs) else "fast"
+    runnable = [(n, c) for n, c, _ in jobs if c]
+    workers, per = parallel_plan(argparse.Namespace(quality=qual, parallel=a.parallel, cores=a.cores), len(runnable))
+    echo(f"[BATCH] {len(runnable)}/{len(jobs)} vaka çözülecek | {workers} eşzamanlı" +
+         (f" x {per} çekirdek" if per else ""))
+    results: dict[str, dict | None] = {}
+    with C.RunLock(wait_s=a.wait) as lock:
+        def work(i, nm, cfg):
+            _TL.prefix = f"[{nm}] " if workers > 1 else ""
+            if per:
+                cfg.cores = per
+            try:
+                if STOP_EVENT.is_set():
+                    return None
+                return run_one(cfg, lock, quiet_box=workers > 1 and i > 0)
+            finally:
+                _TL.prefix = ""
+        try:
+            if workers > 1:
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="cfdbatch") as ex:
+                    futs = {ex.submit(work, i, n, c): n for i, (n, c) in enumerate(runnable)}
+                    for k, fu in enumerate(as_completed(futs), 1):
+                        n = futs[fu]
+                        try:
+                            results[n] = fu.result()
+                        except Exception as e:  # noqa: BLE001
+                            echo(f"[WARN] {n}: {type(e).__name__}: {e}")
+                            results[n] = None
+                        echo(f"[BATCH {k}/{len(runnable)}] {n}: {'OK' if results[n] else 'FAILED'}")
+            else:
+                for k, (n, c) in enumerate(runnable, 1):
+                    echo(f"\n[BATCH {k}/{len(runnable)}] {n}")
+                    results[n] = work(0, n, c)
+        except KeyboardInterrupt:
+            STOP_EVENT.set()
+            kill_all_active()
+            echo("[BATCH] kullanıcı durdurdu")
+    cols = ["vaka", "durum", "akış", "model", "sınır koşulu", "dP_total [Pa]", "dP_static [Pa]", "Q [L/dk]",
+            "Cd", "Fd [N]", "m [kg/s]", "T_çıkış [K]", "Q_duvar [W]", "max Ma", "tork [N m]", "hücre", "güven",
+            "uyarılar"]
+    table = [cols]
+    ok_dirs = []
+    for n, c, err in jobs:
+        s = results.get(n) if c else None
+        if not s:
+            table.append([n, "ATLANDI: " + err if err else "BAŞARISIZ"] + [None] * (len(cols) - 2))
+            continue
+        m, st = s["metrics"], s["settings"]
+        ok_dirs.append(C.runs_dir() / s["case_name"])
+        label = n if s["case_name"] == C.safe_name(n) else f"{n} (önbellek: {s['case_name']})"
+        table.append([label, "OK", st["flow"], st.get("model"), st.get("bc_detail"),
+                      m.get("delta_p_total_pa"), m.get("delta_p_static_pa"), m.get("flow_lpm"), m.get("cd"),
+                      m.get("fd_n"), m.get("mass_flow_kgs"), m.get("t_out_k"), m.get("heat_w"), m.get("mach_max"),
+                      m.get("torque_nm"), m.get("mesh_cells"), (s.get("confidence") or {}).get("score"),
+                      " | ".join(w.split(":")[0] for w in s["warnings"])])
+    import csv as _csv
+    out_csv = C.runs_dir() / f"{base}_batch.csv"
+    with open(out_csv, "w", newline="", encoding="utf-8-sig") as f:
+        _csv.writer(f, delimiter=";").writerows([[("" if v is None else v) for v in r] for r in table])
+    from core import export as EX
+    out_x = EX.write_xlsx(C.runs_dir() / f"{base}_batch.xlsx", {"Toplu vakalar": table})
+    echo("\n+-- TOPLU VAKA ÖZETİ " + "-" * 50)
+    for r in table[1:]:
+        key = r[8] if r[2] == "external" else r[5]
+        echo(f"| {str(r[0])[:28]:28s} {str(r[1])[:22]:22s} {('Cd' if r[2] == 'external' else 'dP') if r[1] == 'OK' else '':2s} "
+             f"{R.fmt(key, 5) if r[1] == 'OK' else '':>10s}  güven {R.fmt(r[16]) if r[1] == 'OK' else '-'}")
+    if len(ok_dirs) >= 2:
+        out = R.compare_cases(ok_dirs, C.runs_dir() / f"{base}_comparison.html")
+        echo(f"| Kıyaslama: runs/{out.name}")
+    echo(f"| Tablo: runs/{out_csv.name} | Excel: runs/{out_x.name}")
+    echo(f"| Başarılı: {len(ok_dirs)}/{len(jobs)}")
+    echo("+" + "-" * 70)
+    return 0 if len(ok_dirs) == len(jobs) else 1
+
+
+def _case_dir(target: str) -> Path:
+    p = Path(target)
+    return p if (p / "summary.json").exists() else C.runs_dir() / C.safe_name(p.name)
+
+
+def cmd_export(a) -> int:
+    """Vaka -> PDF / Excel; --results: tüm results.csv -> Excel."""
+    from core import export as EX
+    if not (a.pdf or a.xlsx):
+        a.pdf = a.xlsx = True
+    done = []
+    try:
+        if a.results:
+            rows = R.read_results()
+            out = Path(a.out) if a.out else C.runs_dir() / "results.xlsx"
+            done.append(EX.write_xlsx(out, EX.results_sheets(rows, R.CSV_COLUMNS)))
+        for t in a.cases:
+            d = _case_dir(t)
+            sp = d / "summary.json"
+            if not sp.exists():
+                raise CFDError("EXPORT", f"summary.json yok: {d}", code="NO_SUMMARY",
+                               hint="runs/ altındaki vaka adını verin veya önce 'run' çalıştırın.")
+            s = json.loads(sp.read_text(encoding="utf-8"))
+            if a.pdf:
+                done.append(EX.write_pdf(d / f"{s['case_name']}.pdf", s))
+            if a.xlsx:
+                done.append(EX.write_xlsx(d / f"{s['case_name']}.xlsx", EX.case_sheets(s)))
+    except CFDError as err:
+        echo(R.error_digest(err, ",".join(a.cases) or "results"))
+        return 1
+    if not done:
+        echo("[HATA] Vaka adı veya --results verin.")
+        return 2
+    for f in done:
+        echo(f"[OK] {f.resolve().relative_to(ROOT) if f.resolve().is_relative_to(ROOT) else f}")
+    return 0
+
+
+def cmd_presets(a) -> int:
+    echo(PS.listing())
+    return 0
+
+
 def cmd_compare(a) -> int:
     dirs = []
     for c in a.cases:
@@ -896,6 +1102,24 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--name", help="Seri adı")
         p.add_argument("--keep-mesh", action="store_true", help="Ağ ve zaman klasörlerini sakla")
 
+    p = sub.add_parser("batch", help="Toplu vaka: CSV'deki her satır bir analiz (paralel) + toplu tablo/Excel")
+    p.add_argument("csv", help="Vaka dosyası: name,source,vel,flow_rate,model,... (CLI seçenek adları sütun olur)")
+    p.add_argument("--parallel", default="auto", help="Eşzamanlı vaka sayısı (auto | sayı | 1)")
+    p.add_argument("--cores", default="auto", help="Vaka başına çekirdek (auto: paylaştırılır)")
+    p.add_argument("--name", help="Toplu iş adı (varsayılan: CSV adı)")
+    p.add_argument("--keep-mesh", action="store_true")
+    p.add_argument("--force", action="store_true", help="Önbelleği yok say")
+    p.add_argument("--wait", type=float, default=0.0)
+
+    p = sub.add_parser("export", help="Vaka raporunu PDF / Excel'e aktar (veya --results: tüm sonuç tablosu)")
+    p.add_argument("cases", nargs="*", help="runs/ altındaki vaka adları")
+    p.add_argument("--pdf", action="store_true", help="PDF (özet + grafik + kesit sayfaları)")
+    p.add_argument("--xlsx", action="store_true", help="Excel (özet, ayarlar, ağızlar, uyarılar, geçmiş)")
+    p.add_argument("--results", action="store_true", help="results.csv -> runs/results.xlsx")
+    p.add_argument("--out", help="--results için çıktı yolu")
+
+    sub.add_parser("presets", help="Hazır ayarları listele (--preset)")
+
     p = sub.add_parser("compare", help="Tasarım kıyaslama")
     p.add_argument("cases", nargs="+", help="runs/ altındaki vaka adları veya klasörleri")
     p.add_argument("--out", help="Çıktı HTML (varsayılan runs/comparison_report.html)")
@@ -939,8 +1163,30 @@ def normalize_argv(argv: list[str]) -> list[str]:
     return out
 
 
+def _subparser(ap: argparse.ArgumentParser, name: str) -> argparse.ArgumentParser:
+    for act in ap._actions:
+        if isinstance(act, argparse._SubParsersAction):
+            return act.choices[name]
+    raise KeyError(name)
+
+
+def parse_with_preset(argv: list[str]) -> argparse.Namespace:
+    """--preset varsa ilgili alt komutun varsayılanlarını önce değiştirir; açık bayraklar yine kazanır."""
+    argv = normalize_argv(list(argv))
+    ap = build_parser()
+    pre = None
+    for i, tok in enumerate(argv):
+        if tok == "--preset" and i + 1 < len(argv):
+            pre = argv[i + 1]
+        elif tok.startswith("--preset="):
+            pre = tok.split("=", 1)[1]
+    if pre in PS.PRESETS and argv and argv[0] in ("run", "opt", "sweep"):
+        PS.apply(_subparser(ap, argv[0]), pre)
+    return ap.parse_args(argv)
+
+
 def main(argv=None) -> int:
-    args = build_parser().parse_args(normalize_argv(list(sys.argv[1:] if argv is None else argv)))
+    args = parse_with_preset(list(sys.argv[1:] if argv is None else argv))
     install_signal_handlers()
     os.chdir(ROOT)
     C.ensure_openfoam_env()
@@ -950,8 +1196,9 @@ def main(argv=None) -> int:
     if args.cmd != "clean":
         C.sweep_orphans()
     try:
-        return {"run": cmd_run, "opt": cmd_opt, "sweep": cmd_sweep, "compare": cmd_compare,
-                "export3d": cmd_export3d, "clean": cmd_clean, "validate": cmd_validate}[args.cmd](args)
+        return {"run": cmd_run, "opt": cmd_opt, "sweep": cmd_sweep, "compare": cmd_compare, "batch": cmd_batch,
+                "export": cmd_export, "presets": cmd_presets, "export3d": cmd_export3d, "clean": cmd_clean,
+                "validate": cmd_validate}[args.cmd](args)
     except CFDError as err:
         echo(R.error_digest(err, getattr(args, "name", None) or "-"))
         return 1
