@@ -5,6 +5,8 @@ Tavsiyeler bilgi amaçlıdır; hiçbir ayarı kendiliğinden değiştirmez (tam 
 """
 from __future__ import annotations
 
+from core import physics as PH
+
 
 def _aspect_perp(meta: dict) -> tuple[float, int] | None:
     """Dış akışta akışa dik en uzun / en kısa boyut oranı ve uzun eksen (yarı-2B adayı)."""
@@ -56,7 +58,8 @@ def pre_advice(cfg, meta: dict, prof: dict, re_: float, plan: dict | None = None
     if model == "highmach" and mach < 0.5:
         adv.append(f"Ma ~ {mach:.2f} < 0.5: rhoCentralFoam düşük Mach'ta çok küçük zaman adımı ister; "
                    "--model compressible daha verimli.")
-    if model == "compressible" and mach < 0.1 and cfg.wall_t is None and cfg.wall_q is None and not cfg.transient:
+    if model == "compressible" and mach < 0.1 and not PH.thermal_requested(cfg) and not cfg.transient \
+            and not getattr(cfg, "gravity", "") and cfg.fluid != "water":
         adv.append(f"Ma ~ {mach:.2f} ve ısı transferi yok: sıkıştırılamaz model aynı sonucu daha hızlı verir.")
     # --- duvar modeli
     if turb == "kEpsilon" and not getattr(cfg, "roughness", None):
@@ -93,4 +96,15 @@ def post_advice(m: dict, warnings: list[str], cfg) -> list[str]:
         adv.append("Çıkışta ters akış: geometriye >= 5 Dh düz çıkış uzantısı ekleyin.")
     if "MASS_BALANCE" in codes and m.get("mesh_cells", 0) < 50000:
         adv.append("Kütle hatası + az hücre: --quality medium/fine ile yeniden çözün.")
+    if "CAVITATION" in codes:
+        adv.append("Kavitasyon riski: sistem basıncını (--p-op) yükseltin, keskin köşeleri yuvarlatın veya giriş "
+                   "hızını düşürün; buhar oluşumu bölgesinde tek fazlı sonuç güvenilmezdir.")
+    if "CHT_BALANCE" in codes:
+        adv.append("Katı ısıl zaman sabiti uzundur: --iter 3000+ verin veya --resume ile devam edin.")
+    if m.get("liquid_volume_change_pct") is not None and abs(m["liquid_volume_change_pct"]) > 1:
+        adv.append(f"VOF sıvı hacmi %{m['liquid_volume_change_pct']:.2f} değişti: maxCo'yu düşürün (--max-co 0.3) "
+                   "veya ağı inceltin.")
+    if m.get("solid_t_max_k") is not None and m.get("solid_t_max_k") - float(getattr(cfg, "t_in", 293.15)) > 80:
+        adv.append("Katı sıcaklığı > 80 K yükseldi: soğutma yetersiz; malzeme/kanatçık ya da akış hızını gözden geçirin "
+                   "(sabit özellik varsayımı büyük ΔT'de kabadır).")
     return adv

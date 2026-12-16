@@ -29,9 +29,16 @@ cfd.bat run geometries\test_manifold_2outlet.step --vel 2 --inlet-dir -x --outle
 | **Sıkıştırılabilir + ısı** | İdeal gaz (hava, N₂, O₂, CO₂, He, H₂, CH₄, Ar, özel gaz) veya su; enerji denklemi, duvar sıcaklığı/ısı akısı, enerji dengesi denetimi (`--model compressible`). |
 | **Yüksek Mach** | Transonik/süpersonik dış ve iç akış, şok yakalayan rhoCentralFoam (`--model highmach --mach 2`); `auto` modeli Mach'a göre seçer. |
 | **Zamana bağlı** | pimpleFoam / rhoPimpleFoam, Courant'a göre uyarlanır Δt, zaman ortalaması, Strouhal (FFT); quasi-2D tünel (`--transient`, `--quasi-2d`). |
-| **Dönen parça** | MRF dönen bölge (`--rpm`, eksen/merkez/yarıçap), tork ve mil gücü. |
+| **Dönen parça** | MRF dönen bölge (`--rpm`, eksen/merkez/yarıçap) veya gerçekten dönen kayan ağ (AMI, `--rot-mode ami`); tork ve mil gücü. |
+| **Doğal taşınım** | Kapalı hacim (`--flow closed`), kaldırma kuvveti (`--gravity`), yön bazlı duvar sıcaklıkları; Nusselt ve Rayleigh. |
+| **Eşlenik ısı (CHT)** | Isıtılan katı cisim + akışkan birlikte (`--solid aluminum --solid-q 15`): katı sıcaklıkları, arayüz ısı dengesi, h ve Nu. |
+| **İki faz (VOF)** | Su/hava serbest yüzey (interFoam, `--vof`): tank, dolum, kanal; sıvı hacmi korunumu. Suda kavitasyon göstergesi (buhar basıncı, σ). |
+| **Gelişmiş sınır/bölge** | Fan eğrisi (`--fan-curve`), zamanla değişen giriş (`--inlet-table`), gözenekli bölge (`--porous`, ölçümden katsayı uydurma), duvar pürüzü (`--roughness`). |
+| **Güven puanı + danışman** | Her sonuçta 0-100 güven puanı (uyarılar, ağ kalitesi, doğrulama, GCI) ve `[TAVSİYE]` satırları (model, rejim, ağ). |
+| **İş akışı** | Hazır ayarlar (`--preset`), toplu vaka CSV (`batch`), PDF/Excel dışa aktarım (`export`), devam (`--resume`), başka vakadan başlangıç (`--init-from`). |
+| **Tasarım araçları** | Hedef değer (ters tasarım), çok amaçlı Pareto cephesi, tornado hassasiyet analizi (`sens`). |
 | **Ağ bağımsızlığı** | 3 ağ + Celik GCI, Richardson ekstrapolasyonu, rapor (`--mesh-study`). |
-| **Doğrulama paketi** | Shah, Colebrook, küre Cd, Taylor-Maccoll koni, Williamson silindir, Stokes dönen küre torku ile sapma raporu (`validate`). |
+| **Doğrulama paketi** | Shah, Colebrook (pürüzsüz/pürüzlü), küre Cd, Taylor-Maccoll koni, süpersonik lüle, Williamson silindir, Stokes dönen küre (MRF/AMI), kavite Nu, VOF hidrostatik, CHT, fan/gözenekli/rampa ile sapma raporu (`validate`). |
 | **3B önizleme** | Analizden önce döndürülebilir model: giriş/çıkış/duvar renkli, akış yönü oklu, ağız tablosu (Dh, alan, normal). |
 | **Profesyonel arayüz** | Koyu tema (grafit + petrol), gömülü Inter/JetBrains Mono, aşama göstergesi ve ilerleme çubuğu, metrik kartları; tamamen çevrimdışı. |
 | **3B sonuç görüntüleyici** | Duvar basıncı, X/Y/Z kesitleri, hıza göre renkli akım çizgileri; tek dosya, çevrimdışı HTML olarak paylaşım (`export3d`). |
@@ -55,7 +62,7 @@ cfd.bat run geometries\test_manifold_2outlet.step --vel 2 --inlet-dir -x --outle
    |  cfd.bat (terminal)          baslat.bat -> tarayıcı --app penceresi
    v                                          v
  +----------------------------- Docker: cfd_engine:2406 ------------------------------+
- |  cfd_tool.py (run|opt|sweep|compare|validate|export3d|clean, mesh-study, kilit)     |
+ |  cfd_tool.py (run|opt|sweep|sens|batch|export|compare|validate|export3d|clean)      |
  |     |                         ^                                                     |
  |     |                    app.py (Streamlit, 5 sekme, 3B önizleme/sonuç, Durdur)     |
  |     v                                                                               |
@@ -64,7 +71,7 @@ cfd.bat run geometries\test_manifold_2outlet.step --vel 2 --inlet-dir -x --outle
  |     v                                                                               |
  |  core/cfd.py  -- /tmp/cfd_work/<vaka> (hızlı Linux diski) --------------------------|
  |     |  master_template/ -> blockMesh -> surfaceFeatureExtract -> snappyHexMesh      |
- |     |  -> checkMesh -> decomposePar -> simple/pimple/rhoSimple/rhoCentralFoam ->     |
+ |     |  -> checkMesh -> decomposePar -> simple/pimple/rho*/buoyant*/interFoam/cht ->   |
  |     |  reconstructPar   [sert timeout + süreç grubu temizliği + MPI yedeği]          |
  |     v                                                                               |
  |  core/physics.py -- model/çözücü seçimi, sınır koşulları, gazlar, zaman, MRF       |

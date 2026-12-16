@@ -27,6 +27,11 @@ Hızlı karar:
    Emin değilsen `--model auto`.
 9. Girdap kopması / salınım / başlangıç süreci: `--transient` (uzun silindir/kanat için `--quasi-2d`).
    Fan, pervane, karıştırıcı, dönen mil: `--rpm 3000 --rot-axis x` (MRF; tork ve mil gücü raporlanır).
+9b. Kapalı kutu/oda, sıcak-soğuk duvar, doğal taşınım: `--flow closed --gravity -z --wall-t "-x=310,+x=290"`.
+   Isıtılan katı (çip, soğutucu) dış akışta: `--solid aluminum --solid-q 15`. Su/hava serbest yüzey: `--vof "box=..."`
+   (+ `--gravity -z --transient`). Rotor-stator etkileşimi: `--rot-mode ami`. Fan eğrisi: `--fan-curve "0:300,40:0"`.
+   Filtre/ızgara: `--porous "box=...;dp=50@1,180@2"`. Pürüzlü boru: `--roughness 0.045 --turb kEpsilon`.
+   Uygulama türü belliyse `--preset <ad>` (`cfd.bat presets`). Çok vaka: `batch vakalar.csv`. Rapor dosyası: `export <vaka>`.
 10. Sonuç kritikse: `--mesh-study` (3 ağ + GCI). Kurulum şüphesinde: `validate --quick`.
 11. Optimizasyon/tarama paralel çalışır (`--parallel auto`); büyük ağda snappyHexMesh de paraleldir (`--mesh-parallel auto`).
 
@@ -40,6 +45,10 @@ Hızlı karar:
 Örnek (süpersonik):cfd.bat run geometries/test_body_external.step --mach 2 --flow external --model highmach --turb inviscid
 Örnek (transient): cfd.bat run silindir.step --vel 0.15 --flow external --transient --quasi-2d --turb laminar
 Örnek (fan, MRF):  cfd.bat run fan.step --vel 5 --rpm 3000 --rot-axis x
+Örnek (kavite):    cfd.bat run kutu.step --flow closed --gravity -z --wall-t "-x=310,+x=290" --turb laminar --iter 3000
+Örnek (CHT):       cfd.bat run sogutucu.step --flow external --vel 2 --solid aluminum --solid-q 15 --iter 2500
+Örnek (VOF):       cfd.bat run tank.step --flow closed --gravity -z --vof "box=-50,-50,-50,50,50,0" --transient --end-time 1
+Örnek (Pareto):    cfd.bat opt --script geometries/parametric_elbow.py --min 15,16 --max 60,24 --vel 2 --inlet-dir -x --outlet-dir +y --objectives "dp:min,q:max"
 Örnek (doğrula):   cfd.bat validate --quick
 Örnek (optimize):  cfd.bat opt --script geometries/parametric_elbow.py --min 15,16 --max 60,24 --vel 2 --inlet-dir -x --outlet-dir +y
 

@@ -87,6 +87,41 @@ Her `CODE` gorevinde:
   sayisindan (dim parametresi). validate: geometriler geometries/_validation/ (alt surec build123d, gitignore).
 - ui/components.py kart ikon sinifi `ic` (Turkce ceviride `iç` olmustu -> CSS kirilmisti; ASCII kalmali).
 
+- Faz 9 sablon katmanlari: extras/ dosyalari tek tek render edilir (topoSetDict, fvOptions, createPatchDict,
+  createBafflesDict, dynamicMeshDict); extras/cht/ alt agaci bolgeler ayrildiktan sonra _render_tree ile yazilir.
+  setup_tool tum 0.orig boundaryField'lara `#includeEtc "caseDicts/setConstraintTypes"` ekler (cyclicAMI vb. icin).
+  Kararli writeInterval = max(iter/5, 1) (devam/kismi kayit icin ara zaman klasoru).
+- Gozenekli bolge: topoSet boxToCell -> cellZone porous + fvOptions explicitPorositySource DarcyForchheimer; dp@U
+  olcumunden d/f en kucuk kareler; yanal yon x1000. Fan: fanPressure (giris totalPressure + tablo). inlet-table:
+  uniformFixedValue/ tableFile carpani. Puruz: nutkRoughWallFunction (kOmegaSST puruzlu duvarda -%15; kEpsilon -%8.6).
+- Transient T kararlilik penceresi: highmach son %10, digerleri son %50 (frac). Lule dogrulamasi: giris toplam basinci
+  ile baslatma (p_init = dp) sart; cikis basinciyla baslatma FPE.
+- Dogal tasinim: --flow closed -> cad tum duzlemsel duvarlari normaline gore wall_px/mx/... boler (STEP B-rep yuz
+  normali, STL ucgen normali); bc none. buoyantSimpleFoam p_rgh kapali hacimde tekil: GAMG+GaussSeidel, tol 1e-7,
+  relTol 0.01, maxIter 200, nNonOrth 0, pRefPoint/pRefValue (DIC/GAMG 1000 iter takiliyordu). Nu = Q L/(A k dT),
+  L sicak-soguk duvar mesafesi; enerji dengesi Nu_soguk/Nu_sicak. Kavite Ra1e5: Nu 4.317 / ref 4.337 (-%0.46).
+- Kavitasyon: su icin fieldMinMax min(p) (mutlak = p*rho + p_op), Antoine buhar basinci; VOF'ta eklenmez.
+- AMI: snappy rotorZone faceZone -> createBaffles (AMI1/AMI2 cyclicAMI) -> dynamicMeshDict solidBody rotatingMotion;
+  rotor duvari movingWallVelocity; pimple fvSolution'da pcorr + correctPhi; daima zamana bagli; buoyant ile yasak.
+- VOF: interFoam (variants/interFoam), p_rgh + alpha.water, setFields (resume'da atlanir), maxAlphaCo = maxCo 0.5;
+  p [Pa] pRefValue 0 -> rapor pfac 1 poff 0. Kapali hacimde son zaman = 20 L/U (U = sqrt(gL)).
+- CHT (yalniz dis akis, kararli): ana yuzeye faceZone/cellZone solid (cellZoneInside inside) -> topoSet invert ile
+  cellZone fluid -> splitMeshRegions -cellZonesOnly -overwrite (arayuz fluid_to_solid / solid_to_fluid). Akiskan
+  sozlukleri buoyant katmanindan (g = 0) gelir ve setup_case ikinci cagrisinda (constant/solid/polyMesh varsa)
+  0.orig|constant|system/fluid/ altina tasinir; regex gruplarina fluid_to_solid eklenir, T arayuzu
+  turbulentTemperatureCoupledBaffleMixed; FO'lara `region fluid;` enjekte edilir. Cozum seri (bolge basina
+  decompose yok). parse_dat postProcessing/<bolge>/<fo> yolunu da okur; pyvista okuyuculari report.foam_view ile
+  /tmp'de akiskan bolgesini tek bolgeli vaka gibi gosteren symlink klasoru kullanir.
+- Guven puani: CONF_PENALTY (uyari kodu basina) + kalite cezasi + dogrulanmamis fizik sinifi (-5) + GCI;
+  validation_report.json birikimlidir (tek vaka kosmak digerlerini silmez).
+- Devam/kismi kayit: hata/zaman asiminda save_failure_logs case'i runs/<vaka>/case'e yazar; --resume oradan polyMesh +
+  mesh_info.json + son zamanla devam eder (RESUMED uyari degil not). --init-from: mapFields -consistent latestTime.
+- DIKKAT: `docker compose exec ... bash -lc "... pkill -f cfd_tool.py ..."` kendi kabugunu da oldurur (exit 143);
+  PID ile durdurun. Calisan dogrulama varken `docker compose restart` yapmayin: arayuz denemesi icin ikinci
+  Streamlit ornegi (`streamlit run app.py --server.port 8502`) acilir, konteyner IP'sinden Playwright ile test edilir.
+- Arayuz hazir ayar secimi: alan anahtarlari preset adiyla sonlanir (`{prefix}_{preset}_...`), boylece preset
+  degisince alanlar yeni varsayilanla kurulur (Session State API uyarisi olmadan).
+
 ## Faz ilerleme tablosu
 | Faz | Icerik | Durum |
 |-----|--------|-------|
@@ -99,3 +134,4 @@ Her `CODE` gorevinde:
 | 6  | Koyu profesyonel arayuz (grafit + petrol, Inter/JetBrains Mono gomulu, ui/) | TAMAM |
 | 7  | --simplify (dis/radyus/pah/delik), paralel opt/sweep, paralel snappy, uyarlanir cekirdek, tam Turkce | TAMAM |
 | 8  | Sinir kosullari (debi/dP/cikis p), sikistirilabilir ideal gaz + isi, yuksek Mach, zamana bagli, MRF, --mesh-study GCI, validate | TAMAM |
+| 9  | Gozenekli/fan/puruz/zamanla giris, dogal tasinim (kapali hacim), kavitasyon, AMI, VOF, CHT, guven puani + danisman, preset, batch, PDF/Excel, resume/mapFields, Pareto/tornado/hedef, arayuz + E2E | TAMAM |

@@ -70,6 +70,36 @@ Varsayılan eksen = akış yönü, merkez = sınır kutusu merkezi, yarıçap pa
 duvarlar `body_rotor` olur: tork [N·m] ve mil gücü [W] raporlanır. highmach ile kullanılamaz (BAD_OPTION).
 Yön sağ el kuralıdır (eksen yönünde başparmak).
 
+## Kapalı hacim, kaldırma kuvveti (`--flow closed`, `--gravity`)
+`--flow closed --gravity -z --wall-t "-x=310,+x=290"`: giriş/çıkışsız hacim; düz duvarlar yönlerine göre
+`wall_px/mx/py/my/pz/mz`. buoyantSimpleFoam/PimpleFoam (p_rgh; gazda ideal gaz, suda Boussinesq). Rapor: Nusselt
+(sıcak/soğuk duvar), Rayleigh, duvar başına ısı ve ortalama basınç. İç akışta `--gravity` = karışık taşınım.
+
+## Eşlenik ısı (`--solid`, yalnızca dış akış, kararlı)
+`--solid aluminum|copper|steel|plastic|"k=..,rho=..,cp=.." --solid-q <W>`: cisim katı bölge olur
+(chtMultiRegionSimpleFoam; snappy cellZone `solid` -> topoSet `fluid` -> splitMeshRegions). Rapor: katı T_max/T_ort,
+yüzey T, arayüz ısısı (= kaynak, CHT_BALANCE), h, Nu. En az 2000-3000 iter; çözüm tek çekirdek.
+
+## İki faz (`--vof`, interFoam, zamana bağlı)
+`--vof "box=x0,y0,z0,x1,y1,z1[;inlet=water|air]"` + `--gravity -z`: başlangıç su kutusu (model birimi), giriş fazı.
+İç akış veya kapalı hacim. Rapor: sıvı hacmi ve değişimi, kapalı hacimde duvar ortalama basınçları. maxCo = maxAlphaCo 0.5.
+Suda tek fazlı çözümlerde kavitasyon göstergesi otomatik: p_min mutlak, buhar basıncı, σ, CAVITATION uyarısı.
+
+## Diğer bölge/sınır seçenekleri
+- `--fan-curve "0:300,20:200,40:0"` (L/dk:Pa) giriş fan eğrisi (iç akış). `--inlet-table "rampa:0.5"` | `"0:0,1:1"` |
+  `"puls:0.2,5"` zamanla değişen giriş çarpanı (transient).
+- `--porous "box=...;d=1e7;f=100"` veya `"box=...;dp=50@1,180@2[;len=20][;dir=x]"` Darcy-Forchheimer bölgesi.
+- `--roughness 0.045` [mm] duvar kum pürüzü (kEpsilon önerilir). `--rot-mode ami` kayan ağ (MRF yerine).
+- `--preset <ad>` akıllı varsayılanlar (`cfd.bat presets`); açık bayrak her zaman ezer.
+- `--resume` aynı vakanın son çözümünden devam; `--init-from <vaka>` mapFields ile başlangıç alanı.
+
+## batch / export / sens
+```
+cfd.bat batch vakalar.csv [--parallel auto] [--force]        (name,source,+CLI sütunları; ; veya , ayırıcı)
+cfd.bat export <vaka> [--pdf] [--xlsx]  |  cfd.bat export --results
+cfd.bat sens --script geometries/x.py --base 30,20 [--delta 10] [--names a,b] [--objective dp] <fizik bayrakları>
+```
+
 ## Ağ bağımsızlığı (`run ... --mesh-study`)
 Aynı ayarlarla kaba/orta/ince (taban hücre ölçeği 1.96/1.4/1.0) üç ağ çözülür; Celik (2008) GCI ile gözlenen
 mertebe p, Richardson ekstrapolasyonu ve GCI_ince [%] hesaplanır. `--metric delta_p_total_pa|cd|...` izlenen
@@ -78,7 +108,8 @@ metrik. Çıktı: `runs/<vaka>_mesh_study.html` + `.json`. GCI < %5 -> ağdan ba
 ## validate — çözücü doğrulama paketi
 ```
 cfd.bat validate --quick            (~3 dk: laminer boru, debi BC, basınç BC, ısı dengesi)
-cfd.bat validate                    (tam: + türbülanslı boru, küre Cd, Mach 2 koni, silindir Re100, dönen küre MRF)
+cfd.bat validate                    (tam: + türbülanslı/pürüzlü boru, küre Cd, Mach 2 koni, lüle, silindir Re100,
+                                     dönen küre MRF/AMI, kavite Ra1e5, VOF hidrostatik, CHT küre)
 cfd.bat validate --cases sphere_cd,cone_mach2 [--force] [--cores 4]
 ```
 Her vaka analitik/deneysel referansla kıyaslanır, sapma ve tolerans `runs/validation_report.html` (+ `.json`)
@@ -94,7 +125,9 @@ cfd.bat opt --script geometries/x.py --min a1[,a2] --max u1[,u2] --vel <m/s> [--
   Vaka başına çekirdek = kullanılabilir çekirdek / eşzamanlı vaka (`--cores N` ezer). `1`: eski sıralı davranış.
   Yerel arama (Powell/Brent) doğası gereği sıralıdır ve tüm çekirdekleri kullanır.
   Paralel çıktıda her satırın başında vaka etiketi bulunur: `[e003]   [MESH] ...`.
-- Hedef: iç akış `delta_p_total_pa`, dış akış `cd` -> minimize.
+- Hedef: iç akış `delta_p_total_pa`, dış akış `cd` -> minimize. `--objective q:max | t_out:target=320 |
+  share:outlet_1:target=50` (target = ters tasarım). `--objectives "dp:min,q:max"` -> LHS + Pareto cephesi + diz
+  noktası (`runs/<seri>_pareto.html`).
 - Aşama 1: Latin Hypercube (bütçenin yarısı, evals >= 6). Aşama 2: en iyi noktadan yerel arama
   (1 parametre: bounded Brent, 2-4 parametre: Powell, sınırlı).
 - Kuantizasyon: aday değerler `--step` adımına yuvarlanır (auto: aralık %1, en az 0.05) -> tekrarlar 0 sn.
