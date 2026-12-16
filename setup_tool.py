@@ -1230,12 +1230,24 @@ MRF1
 
 TEMPLATES["extras/system/topoSetDict"] = foam_header("dictionary", "topoSetDict", "system") + """actions
 (
-    {
+{{TOPOSET_ACTIONS}}
+);
+""" + END
+
+# Donen bolge: snappy'nin urettigi 'rotor' cellZone -> hucre kumesi; bolge icindeki duvar yuzleri -> rotorFaces
+TEMPLATES["snippets/toposet_rotor.tmpl"] = """    {
         name    rotor;
         type    cellSet;
         action  new;
         source  {{ROT_CELL_SOURCE}};
 {{ROT_CELL_ARGS}}
+    }
+    {
+        name    rotor;
+        type    cellZoneSet;
+        action  new;
+        source  setToCellZone;
+        set     rotor;
     }
     {
         name    rotorFaces;
@@ -1251,9 +1263,52 @@ TEMPLATES["extras/system/topoSetDict"] = foam_header("dictionary", "topoSetDict"
         source  cellToFace;
         set     rotor;
         option  all;
+    }"""
+
+# Gozenekli bolge: kutu icindeki hucreler -> cellZone 'porous'
+TEMPLATES["snippets/toposet_porous.tmpl"] = """    {
+        name    porous;
+        type    cellSet;
+        action  new;
+        source  boxToCell;
+        box     {{POR_MIN}} {{POR_MAX}};
     }
-);
+    {
+        name    porous;
+        type    cellZoneSet;
+        action  new;
+        source  setToCellZone;
+        set     porous;
+    }"""
+
+TEMPLATES["extras/system/fvOptions"] = foam_header("dictionary", "fvOptions", "system") + """{{FV_OPTIONS}}
 """ + END
+
+# Darcy-Forchheimer: kaynak = -(mu d + rho |U| f / 2) U  (kinematik cozucude nu ve 1)
+TEMPLATES["snippets/fvoptions_porous.tmpl"] = """porosity1
+{
+    type            explicitPorositySource;
+
+    explicitPorositySourceCoeffs
+    {
+        selectionMode   cellZone;
+        cellZone        porous;
+        type            DarcyForchheimer;
+        d               {{POR_D}};
+        f               {{POR_F}};
+
+        coordinateSystem
+        {
+            origin  (0 0 0);
+            rotation
+            {
+                type    axes;
+                e1      {{POR_E1}};
+                e2      {{POR_E2}};
+            }
+        }
+    }
+}"""
 
 TEMPLATES["extras/system/createPatchDict"] = foam_header("dictionary", "createPatchDict", "system") + """pointSync false;
 

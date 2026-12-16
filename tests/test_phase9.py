@@ -1,0 +1,157 @@
+"""Faz 9 testleri: zamana bağlı giriş tablosu, gözenekli bölge, fan eğrisi, pürüz, lüle referansı, T kararlılık uyarısı."""
+import math
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+from core import CFDError  # noqa: E402
+from core import cfd as C  # noqa: E402
+from core import physics as PH  # noqa: E402
+from core import report as R  # noqa: E402
+from core import validation as V  # noqa: E402
+from test_phase8 import internal_meta  # noqa: E402
+
+
+class TestInletTable(unittest.TestCase):
+    def test_forms(self):
+        t = PH.parse_inlet_table("0:0,0.5:1,2:1")
+        self.assertEqual(t["points"], [(0.0, 0.0), (0.5, 1.0), (2.0, 1.0)])
+        self.assertFalse(t["repeat"])
+        r = PH.parse_inlet_table("rampa:0.1")
+        self.assertEqual(r["points"], [(0.0, 0.0), (0.1, 1.0)])
+        p = PH.parse_inlet_table("puls:0.3,2")
+        self.assertTrue(p["repeat"])
+        self.assertEqual(len(p["points"]), 33)
+        self.assertAlmostEqual(p["points"][-1][0], 0.5)
+        self.assertAlmostEqual(max(v for _, v in p["points"]), 1.3)
+        self.assertIsNone(PH.parse_inlet_table(""))
+        for bad in ("abc", "1:2", "puls:1,0", "rampa:-1"):
+            with self.subTest(bad=bad), self.assertRaises(CFDError):
+                PH.parse_inlet_table(bad)
+
+    def test_velocity_and_flow_rate_bc(self):
+        m = internal_meta()
+        cfg = C.RunConfig(source="", vel=2, transient=True, inlet_table="rampa:0.2")
+        v = PH.boundary_values(m, cfg, PH.solver_profile(cfg, m), [2, 0, 0])
+        self.assertIn("uniformFixedValue", v["U_INLET_BC"] + v["U_PATCH_BC"])
+        self.assertIn("table", v["U_INLET_BC"] + v["U_PATCH_BC"])
+        cfg = C.RunConfig(source="", bc="flow_rate", flow_rate=4e-4, transient=True, inlet_table="puls:0.2,5")
+        v = PH.boundary_values(m, cfg, PH.solver_profile(cfg, m), [1, 0, 0])
+        self.assertIn("outOfBounds     repeat;", v["U_PATCH_BC"])
+
+    def test_requires_transient(self):
+        m = internal_meta()
+        cfg = C.RunConfig(source="", vel=2, inlet_table="rampa:0.2")
+        with self.assertRaises(CFDError):
+            PH.validate_options(cfg, m, PH.solver_profile(cfg, m))
+
+
+class TestPorous(unittest.TestCase):
+    def test_curve_fit(self):
+        por = PH.parse_porous("box=90,-6,-6,110,6,6;dp=50@0.75,120@1.5;len=20", 1e-3)
+        self.assertAlmostEqual(por["box"][0], 0.09)
+        d, f, L = PH.porous_coeffs(por, 1.2, 1.8e-5, [1, 0, 0])
+        self.assertAlmostEqual(L, 0.02)
+        # dp/L = mu d U + rho f U^2 / 2 her iki noktayı tam sağlar
+        for u, dp in ((0.75, 50), (1.5, 120)):
+            self.assertAlmostEqual((1.8e-5 * d * u + 0.5 * 1.2 * f * u * u) * L, dp, places=6)
+        self.assertAlmostEqual(d, 1.4815e8, delta=1e4)
+        self.assertAlmostEqual(f, 1481.5, delta=1)
+
+    def test_direct_and_values(self):
+        por = PH.parse_porous("box=0,0,0,10,10,10;d=5e8;f=0;dir=x", 1e-3)
+        d, f, L = PH.porous_coeffs(por, 1.2, 1.8e-5, [1, 0, 0])
+        self.assertEqual((d, f), (5e8, 0.0))
+        self.assertAlmostEqual(L, 0.01)
+        pv = PH.porous_values(por, d, f, [1, 0, 0])
+        self.assertIn("5e+11", pv["POR_D"])   # yanal yön x1e3
+        for bad in ("box=1,1,1,0,0,0;d=1", "d=1", "box=0,0,0,1,1,1;d=0;f=0"):
+            with self.subTest(bad=bad), self.assertRaises(CFDError):
+                PH.parse_porous(bad, 1e-3)
+
+    def test_render(self):
+        m = internal_meta()
+        cfg = C.RunConfig(source="", vel=1, porous="box=50,-10,-10,100,10,10;d=1e8;f=10")
+        plan = C.plan_mesh(m, cfg)
+        d = Path(tempfile.mkdtemp())
+        C.setup_case(d, m, cfg, plan, 1, False)
+        fv = (d / "system" / "fvOptions").read_text()
+        self.assertIn("DarcyForchheimer", fv)
+        self.assertIn("boxToCell", (d / "system" / "topoSetDict").read_text())
+        self.assertFalse((d / "constant" / "MRFProperties").exists())
+        for f in d.rglob("*"):
+            if f.is_file():
+                self.assertNotIn("{{", f.read_text(), str(f))
+
+
+class TestFan(unittest.TestCase):
+    def test_parse(self):
+        pts = PH.parse_fan_curve("0:300,20:200,40:0")
+        self.assertAlmostEqual(pts[1][0], 20 / 60000)
+        self.assertEqual(pts[2][1], 0.0)
+        self.assertAlmostEqual(PH.parse_fan_curve("0m3/h:250,100m3/h:0")[1][0], 100 / 3600)
+        for bad in ("0:100", "0:100,10:200", "0kg/s:100,1kg/s:0", "x:1,y:2"):
+            with self.subTest(bad=bad), self.assertRaises(CFDError):
+                PH.parse_fan_curve(bad)
+
+    def test_bc_and_rules(self):
+        m = internal_meta()
+        cfg = C.RunConfig(source="", bc="fan", fan_curve="0:300,20:0", vel=None)
+        prof = PH.solver_profile(cfg, m)
+        v = PH.boundary_values(m, cfg, prof, [1, 0, 0])
+        self.assertIn("fanPressure", v["P_INLET_BC"] + v["P_PATCH_BC"])
+        self.assertIn("fanCurve", v["P_INLET_BC"] + v["P_PATCH_BC"])
+        cfg = C.RunConfig(source="", bc="fan", fan_curve="0:3e4,20:0", vel=None, model="highmach")
+        with self.assertRaises(CFDError):
+            PH.validate_options(cfg, m, PH.solver_profile(cfg, m))
+
+
+class TestRoughnessAndHash(unittest.TestCase):
+    def test_rough_wall(self):
+        m = internal_meta()
+        cfg = C.RunConfig(source="", vel=10, turb="kEpsilon", roughness=0.2)
+        d = Path(tempfile.mkdtemp())
+        C.setup_case(d, m, cfg, C.plan_mesh(m, cfg), 1, False)
+        nut = (d / "0.orig" / "nut").read_text()
+        self.assertIn("nutkRoughWallFunction", nut)
+        self.assertIn("0.0002", nut)
+
+    def test_hash_defaults(self):
+        src = Path(tempfile.mkdtemp()) / "g.stl"
+        src.write_text("solid a\nendsolid a\n")
+        a = C.RunConfig(source=str(src), vel=1)
+        b = C.RunConfig(source=str(src), vel=1, roughness=None, inlet_table="", porous="", fan_curve="")
+        self.assertEqual(C.run_hash(a), C.run_hash(b))
+
+
+class TestNozzleRef(unittest.TestCase):
+    def test_isentropic(self):
+        r = V.isentropic_exit(2.0)
+        vals = list(r.values())
+        self.assertTrue(any(abs(x - 2.197) < 1e-3 for x in vals))
+        self.assertTrue(any(abs(x - 0.09393) < 1e-4 for x in vals))
+        self.assertAlmostEqual(V.nozzle_radius(0.0), V.nozzle_radius(5.0))
+        self.assertAlmostEqual((V.nozzle_radius(60.0) / V.nozzle_radius(30.0)) ** 2, 2.0, places=3)
+
+
+class TestSteadyTemperatureWarning(unittest.TestCase):
+    def _warn(self, series, model="compressible"):
+        m = {"history": {"t_out_series": [series]}, "dt_k": 2.0, "t_end": series[-1][0], "model": model,
+             "transient": True}
+        cfg = C.RunConfig(source="", vel=1, model=model, transient=True)
+        return [w for w in R.health_checks(m, cfg) if "sıcaklığı" in w]
+
+    def test_flags_drift_only(self):
+        drift = [(i * 0.01, 300 + i * 0.1) for i in range(100)]
+        flat = [(i * 0.01, 300.0 + (0.05 if i % 2 else 0)) for i in range(100)]
+        self.assertTrue(self._warn(drift))
+        self.assertFalse(self._warn(flat))
+
+
+if __name__ == "__main__":
+    unittest.main()

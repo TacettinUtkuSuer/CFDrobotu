@@ -64,6 +64,15 @@ def add_physics_args(p: argparse.ArgumentParser, quality_default: str) -> None:
                    help="--dp girişte toplam (varsayılan, rezervuar) veya statik basınç olarak uygulanır")
     g.add_argument("--outlet-p", default="",
                    help="Çıkış statik basınçları [Pa, gösterge]: 150 (hepsi) veya outlet_1=200,outlet_2=0")
+    g.add_argument("--fan-curve", default="",
+                   help="Girişte fan: 'Q:dp,...' (L/dk : Pa; ör. 0:300,20:200,40:0). Çalışma noktası çözümden çıkar")
+    g.add_argument("--inlet-table", default="",
+                   help="Zamanla değişen giriş çarpanı (--transient): '0:0,0.5:1' | 'puls:0.3,2' (genlik,Hz) | 'rampa:0.5'")
+    x = p.add_argument_group("duvar ve gözenekli ortam")
+    x.add_argument("--roughness", type=float, help="Duvar eşdeğer kum pürüzlülüğü ks [mm] (çelik ~0.045, döküm ~0.26)")
+    x.add_argument("--porous", default="",
+                   help="Gözenekli bölge: 'box=x0,y0,z0,x1,y1,z1;d=1e7;f=100' veya 'box=...;dp=50@1,180@2;len=20;dir=x' "
+                        "(box/len mm, dp Pa @ yüzey hızı m/s)")
     p.add_argument("--flow", choices=["internal", "external"], default="internal",
                    help="internal: STEP akışkan hacmidir | external: STEP katı cisimdir (rüzgâr tüneli)")
     p.add_argument("--flow-dir", default="+x", help="Dış akış yönü (+x,-x,+y,-y,+z,-z)")
@@ -119,10 +128,10 @@ def add_physics_args(p: argparse.ArgumentParser, quality_default: str) -> None:
 
 def bc_fields(a) -> dict:
     """--vel / --mach / --flow-rate / --dp -> RunConfig sınır koşulu alanları (tek seçim)."""
-    given = [k for k in ("vel", "mach", "flow_rate", "dp") if getattr(a, k, None) not in (None, "")]
+    given = [k for k in ("vel", "mach", "flow_rate", "dp", "fan_curve") if getattr(a, k, None) not in (None, "")]
     if len(given) > 1:
         raise CFDError("PREFLIGHT", "Birden fazla sınır koşulu verildi: " + ", ".join("--" + g.replace("_", "-")
-                       for g in given), code="BAD_OPTION", hint="--vel, --mach, --flow-rate veya --dp'den yalnızca birini verin.")
+                       for g in given), code="BAD_OPTION", hint="--vel, --mach, --flow-rate, --dp veya --fan-curve'den yalnızca birini verin.")
     if not given:
         raise CFDError("PREFLIGHT", "Sınır koşulu eksik.", code="BAD_OPTION",
                        hint="--vel 2 | --mach 2 | --flow-rate 12lpm | --dp 250 seçeneklerinden birini verin.")
@@ -136,6 +145,9 @@ def bc_fields(a) -> dict:
         out.update({"bc": "flow_rate", "flow_rate": q, "flow_rate_kind": kind, "vel": None})
     elif a.dp is not None:
         out.update({"bc": "pressure", "dp": float(a.dp), "vel": None})
+    elif getattr(a, "fan_curve", ""):
+        PH.parse_fan_curve(a.fan_curve)
+        out.update({"bc": "fan", "fan_curve": a.fan_curve.strip(), "vel": None})
     return out
 
 
@@ -153,7 +165,9 @@ def make_cfg(a, source: str, name: str | None, mode: str, param_value: str = "",
                        gas_pr=a.gas_pr, transient=a.transient, end_time=a.end_time, max_co=a.max_co,
                        rot_rpm=a.rot_rpm, rot_axis=a.rot_axis, rot_origin=a.rot_origin, rot_radius=a.rot_radius,
                        rot_length=a.rot_length, quasi2d=a.quasi_2d,
-                       mesh_scale=float(getattr(a, "mesh_scale", 1.0) or 1.0))
+                       mesh_scale=float(getattr(a, "mesh_scale", 1.0) or 1.0),
+                       roughness=getattr(a, "roughness", None), inlet_table=(getattr(a, "inlet_table", "") or "").strip(),
+                       porous=(getattr(a, "porous", "") or "").strip())
 
 
 def resolve_timeout(a) -> float:
@@ -197,6 +211,18 @@ def transparency_box(cfg: C.RunConfig, meta: dict, plan: dict, name: str, h: str
         rv = PH.rotor_values(meta, cfg, plan)
         rot = (f"\n| DÖNEN  : MRF {cfg.rot_rpm:g} dev/dk (omega {rv['omega']:.4g} rad/s) | eksen {C.vec(rv['axis'])} | "
                f"r={rv['radius'] * 1e3:.4g} mm boy {rv['length'] * 1e3:.4g} mm")
+    extra = []
+    if cfg.roughness:
+        extra.append(f"pürüzlülük ks={cfg.roughness:g} mm" + (" (laminerde etkisiz)" if cfg.turb in ("laminar", "inviscid") else ""))
+    if cfg.porous:
+        por = PH.parse_porous(cfg.porous, cfg.scale)
+        fd = meta.get("flow_dir") if cfg.flow == "external" else meta.get("inlet_inward")
+        g = prof["gas"]
+        rho_p = g["rho"] if prof["compressible"] else rho
+        d, f, ln = PH.porous_coeffs(por, rho_p, g["mu"] if prof["compressible"] else rho * nu, fd)
+        extra.append(f"gözenekli d={d:.3g} 1/m2 f={f:.3g} 1/m L={ln * 1e3:.3g} mm")
+    if extra:
+        rot += "\n| ORTAM  : " + " | ".join(extra)
     lines = [
         f"+-- CFD_ENGINE | vaka: {name} | imza {h} " + "-" * 20,
         f"| FİZİK  : {cfg.flow} | {PH.model_label(prof)} | {cfg.fluid} rho={rho:.4g} nu={nu:.4g} | {cfg.turb} | "

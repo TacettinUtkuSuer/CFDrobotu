@@ -1,0 +1,24 @@
+porosity1
+{
+    type            explicitPorositySource;
+
+    explicitPorositySourceCoeffs
+    {
+        selectionMode   cellZone;
+        cellZone        porous;
+        type            DarcyForchheimer;
+        d               {{POR_D}};
+        f               {{POR_F}};
+
+        coordinateSystem
+        {
+            origin  (0 0 0);
+            rotation
+            {
+                type    axes;
+                e1      {{POR_E1}};
+                e2      {{POR_E2}};
+            }
+        }
+    }
+}

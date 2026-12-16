@@ -36,7 +36,7 @@ GASES = {
     "water": {"M": 18.02, "cp": 4182.0, "mu": 1.0e-3, "Pr": 7.0, "rho": 998.0, "c": 1480.0, "label": "su (sıvı)"},
 }
 MODELS = ("incompressible", "compressible", "highmach", "auto")
-BC_MODES = ("velocity", "flow_rate", "pressure")
+BC_MODES = ("velocity", "flow_rate", "pressure", "fan")
 MACH_COMPRESSIBLE, MACH_HIGH = 0.3, 0.7
 
 # debi birimleri -> (SI çarpanı, tür)
@@ -158,6 +158,11 @@ def ref_velocity(meta: dict, cfg, rho: float | None = None) -> float:
             return q / a
     if cfg.bc == "pressure" and cfg.dp:
         return math.sqrt(2.0 * abs(cfg.dp) / rho)
+    if cfg.bc == "fan" and getattr(cfg, "fan_curve", None):
+        a = inlet_area(meta)
+        pts = parse_fan_curve(cfg.fan_curve)
+        if a > 0:
+            return 0.5 * pts[-1][0] / a   # çalışma noktası tahmini: serbest debinin yarısı
     return float(cfg.vel or 0.0)
 
 
@@ -207,7 +212,7 @@ def solver_profile(cfg, meta: dict | None = None) -> dict:
     return {"model": model, "app": app, "overlays": overlays, "compressible": model != "incompressible",
             "transient": transient, "highmach": model == "highmach", "rotating": rotating, "gas": g,
             "u_ref": u, "mach": u / g["c"] if g["c"] else 0.0, "notes": notes,
-            "potential": model == "incompressible" and not transient and cfg.bc != "pressure"}
+            "potential": model == "incompressible" and not transient and cfg.bc not in ("pressure", "fan")}
 
 
 def validate_options(cfg, meta: dict, prof: dict) -> None:
@@ -240,8 +245,166 @@ def validate_options(cfg, meta: dict, prof: dict) -> None:
     bad = [k for k in outs if k != "*" and k not in names]
     if bad:
         raise _bad(f"Bilinmeyen çıkış adı: {', '.join(bad)}.", f"Mevcut çıkışlar: {', '.join(names) or '-'}")
+    if cfg.bc == "fan":
+        if cfg.flow == "external" or prof["highmach"]:
+            raise _bad("Fan eğrisi yalnızca iç akışta ve sıkıştırılamaz/compressible modelde kullanılabilir.",
+                       "--flow internal ve --model incompressible|compressible seçin.")
+        parse_fan_curve(cfg.fan_curve)
+    tab = parse_inlet_table(getattr(cfg, "inlet_table", None))
+    if tab:
+        if not prof["transient"] or prof["highmach"]:
+            raise _bad("--inlet-table zamana bağlı çözüm ister (yüksek Mach hariç).",
+                       "--transient ekleyin; kararlı çözümde giriş sabittir.")
+        if cfg.bc == "fan":
+            raise _bad("Fan eğrisi ile --inlet-table birlikte kullanılamaz.", "Birini seçin.")
+    rough = getattr(cfg, "roughness", None)
+    if rough is not None and rough < 0:
+        raise _bad("--roughness negatif olamaz [mm].", "Örnek: --roughness 0.05 (ticari çelik boru ~0.045 mm)")
+    if getattr(cfg, "porous", None):
+        if prof["highmach"]:
+            raise _bad("Gözenekli bölge rhoCentralFoam ile kullanılamaz.", "--model compressible seçin.")
+        parse_porous(cfg.porous, cfg.scale)
     if cfg.transient and cfg.end_time is not None and cfg.end_time <= 0:
         raise _bad("--end-time pozitif olmalı [s].", "Örnek: --end-time 2.5 (veya auto)")
+
+
+# ----------------------------------------------------------------------------- faz 9: gelişmiş sınır koşulları
+def parse_inlet_table(text) -> dict | None:
+    """--inlet-table: zamana bağlı giriş çarpanı f(t) (sınır koşulu değeri x f).
+    't:f,t:f,...' (doğrusal ara değer, uçlarda sabit) | 'puls:genlik,frekans[,ortalama]' (f = ort + A sin 2 pi f t,
+    tek periyot tablo + periyodik tekrar) | 'rampa:sure' (0 -> 1 doğrusal, sonra sabit)."""
+    if text in (None, ""):
+        return None
+    t = str(text).strip().lower().replace(" ", "")
+    try:
+        if t.startswith(("puls:", "pulse:", "sin:")):
+            v = [float(x) for x in t.split(":", 1)[1].split(",")]
+            amp, freq = v[0], v[1]
+            mean = v[2] if len(v) > 2 else 1.0
+            if freq <= 0:
+                raise ValueError
+            n = 32
+            pts = [(i / (n * freq), mean + amp * math.sin(2 * math.pi * i / n)) for i in range(n + 1)]
+            return {"points": pts, "repeat": True, "label": f"puls: {mean:g} + {amp:g} sin(2 pi {freq:g} t)"}
+        if t.startswith(("rampa:", "ramp:")):
+            tr = float(t.split(":", 1)[1])
+            if tr <= 0:
+                raise ValueError
+            return {"points": [(0.0, 0.0), (tr, 1.0)], "repeat": False, "label": f"rampa {tr:g} s"}
+        pts = []
+        for item in t.split(","):
+            a, b = item.split(":")
+            pts.append((float(a), float(b)))
+        pts.sort()
+        if len(pts) < 2 or pts[0][0] < 0:
+            raise ValueError
+        return {"points": pts, "repeat": False, "label": "tablo " + ", ".join(f"{a:g}s:{b:g}" for a, b in pts)}
+    except (ValueError, IndexError):
+        raise _bad(f"Geçersiz --inlet-table: {text}",
+                   "Örnek: '0:0,0.5:1,2:1' (zaman:çarpan) | 'puls:0.3,2' (genlik, Hz) | 'rampa:0.5' (s)") from None
+
+
+def _f1(key: str, tab: dict, fmt) -> list[str]:
+    """OpenFOAM Function1 tablo girdisi (sözlük biçimi; periyodikse outOfBounds repeat)."""
+    vals = " ".join(f"({t:.9g} {fmt(f)})" for t, f in tab["points"])
+    return [key, "{", "    type            table;", f"    values          ({vals});",
+            f"    outOfBounds     {'repeat' if tab['repeat'] else 'clamp'};", "}"]
+
+
+def parse_porous(text, scale: float) -> dict | None:
+    """--porous 'box=x0,y0,z0,x1,y1,z1;d=1e7;f=100[;dir=x]'  veya  'box=...;dp=50@1,180@2[;len=20][;dir=x]'.
+    box ve len model biriminde (mm). dp=Pa@m/s çiftleri (yüzey hızı) -> Darcy-Forchheimer katsayıları uydurulur."""
+    if text in (None, ""):
+        return None
+    d = {}
+    for part in str(text).replace(" ", "").split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            d[k.lower()] = v
+    try:
+        box = [float(x) * scale for x in d["box"].split(",")]
+        if len(box) != 6 or any(box[i] >= box[i + 3] for i in range(3)):
+            raise ValueError
+        out = {"box": box, "dir": None, "d": None, "f": None, "curve": None, "len": None}
+        if "dir" in d:
+            out["dir"] = _unit(parse_vec(d["dir"]))
+        if "dp" in d:
+            out["curve"] = [(float(b), float(a)) for a, b in (x.split("@") for x in d["dp"].split(","))]
+            if "len" in d:
+                out["len"] = float(d["len"]) * scale
+        else:
+            out["d"], out["f"] = float(d.get("d", 0)), float(d.get("f", 0))
+            if out["d"] < 0 or out["f"] < 0 or out["d"] + out["f"] == 0:
+                raise ValueError
+        return out
+    except (KeyError, ValueError, TypeError):
+        raise _bad(f"Geçersiz --porous: {text}",
+                   "Örnek: 'box=90,-6,-6,110,6,6;d=5e8;f=0' veya 'box=...;dp=50@1,180@2;len=20;dir=x' "
+                   "(box/len mm, dp Pa @ m/s)") from None
+
+
+def porous_coeffs(por: dict, rho: float, mu: float, flow_dir) -> tuple[float, float, float]:
+    """(d [1/m2], f [1/m], kalınlık L [m]). dp/L = mu d U + rho f U^2 / 2 en küçük kareler (a, b >= 0)."""
+    box = por["box"]
+    ax = _unit(por["dir"] or flow_dir or [1.0, 0, 0])
+    ext = [box[i + 3] - box[i] for i in range(3)]
+    length = por["len"] or sum(abs(ax[i]) * ext[i] for i in range(3))
+    if por["curve"] is None:
+        return por["d"], por["f"], length
+    pts = por["curve"]
+    # [U, U^2] [a, b]^T = dp/L
+    s11 = sum(u * u for u, _ in pts)
+    s12 = sum(u ** 3 for u, _ in pts)
+    s22 = sum(u ** 4 for u, _ in pts)
+    r1 = sum(u * dp / length for u, dp in pts)
+    r2 = sum(u * u * dp / length for u, dp in pts)
+    det = s11 * s22 - s12 * s12
+    if len(pts) >= 2 and abs(det) > 1e-30:
+        a = (r1 * s22 - r2 * s12) / det
+        b = (s11 * r2 - s12 * r1) / det
+    else:
+        a, b = r1 / s11, 0.0
+    if a < 0:   # yalnızca karesel
+        a, b = 0.0, r2 / s22
+    if b < 0:   # yalnızca doğrusal
+        a, b = r1 / s11, 0.0
+    return a / mu, 2 * b / rho, length
+
+
+def porous_values(por: dict, d: float, f: float, flow_dir) -> dict:
+    vecs = [[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]]
+    if por["dir"]:
+        e1 = _unit(por["dir"])
+        e2 = min(vecs, key=lambda v: abs(sum(v[i] * e1[i] for i in range(3))))
+        e2 = _unit([e2[i] - sum(e2[j] * e1[j] for j in range(3)) * e1[i] for i in range(3)])
+        dv, fv = (d, d * 1e3, d * 1e3), (f, f * 1e3, f * 1e3)   # yanal akış ~engellenir (petek / filtre)
+    else:
+        e1, e2 = [1.0, 0, 0], [0, 1.0, 0]
+        dv, fv = (d, d, d), (f, f, f)
+    b = por["box"]
+    return {"POR_MIN": vec(b[:3]), "POR_MAX": vec(b[3:]), "POR_D": vec(dv), "POR_F": vec(fv),
+            "POR_E1": vec(e1), "POR_E2": vec(e2)}
+
+
+def parse_fan_curve(text) -> list[tuple[float, float]]:
+    """--fan-curve 'Q:dp,Q:dp,...'  Q birimli (12lpm, 0.5m3/h; birimsiz = L/dk), dp Pa (fanın toplam basınç artışı)."""
+    pts = []
+    try:
+        for item in str(text).replace(" ", "").split(","):
+            q, dp = item.split(":")
+            m = re.fullmatch(r"([0-9.eE+-]+)([a-z/0-9]*)", q.lower())
+            unit = m.group(2) or "lpm"
+            if unit not in FLOW_UNITS or FLOW_UNITS[unit][1] != "vol":
+                raise ValueError
+            pts.append((float(m.group(1)) * FLOW_UNITS[unit][0], float(dp)))
+    except (ValueError, AttributeError, CFDError):
+        raise _bad(f"Geçersiz --fan-curve: {text}",
+                   "Örnek: '0:300,20:200,40:0' (L/dk : Pa) veya '0m3/h:250,100m3/h:0'") from None
+    pts.sort()
+    if len(pts) < 2 or any(b[1] > a[1] for a, b in zip(pts, pts[1:])):
+        raise _bad("Fan eğrisi en az 2 nokta içermeli ve debi arttıkça basınç azalmalı.",
+                   "Örnek: '0:300,20:200,40:0' (L/dk : Pa)")
+    return pts
 
 
 # ----------------------------------------------------------------------------- şablon değerleri
@@ -272,6 +435,11 @@ def boundary_values(meta: dict, cfg, prof: dict, u_vec: list[float], plan: dict 
     lchar = (plan or {}).get("lref_m") or meta.get("lref_m") or meta.get("longest_edge_m") or 1.0
 
     u_in = _ent("type            fixedValue;", f"value           uniform {vec(u_vec)};")
+    tab = parse_inlet_table(getattr(cfg, "inlet_table", None))
+    if tab and cfg.bc == "velocity":
+        u_in = _ent("type            uniformFixedValue;",
+                    *_f1("uniformValue", tab, lambda f: vec([c * f for c in u_vec])),
+                    f"value           uniform {vec(u_vec)};")
     u_out = _ent("type            inletOutlet;", "inletValue      uniform (0 0 0);",
                  f"value           uniform {vec(u_vec) if ext else '(0 0 0)'};")
     p_in = _ent("type            zeroGradient;")
@@ -299,19 +467,26 @@ def boundary_values(meta: dict, cfg, prof: dict, u_vec: list[float], plan: dict 
             if not nm.startswith("inlet"):
                 continue
             share = cfg.flow_rate * port["area_m2"] / a_tot
-            if cfg.flow_rate_kind == "mass":
-                if comp:
-                    lines = [f"massFlowRate    {share:.9g};", "rho             rho;", f"rhoInlet        {rho:.9g};"]
-                else:
-                    lines = [f"volumetricFlowRate {share / rho:.9g};"]
+            if cfg.flow_rate_kind == "mass" and comp:
+                key, val, extra = "massFlowRate", share, ["rho             rho;", f"rhoInlet        {rho:.9g};"]
             else:
-                lines = [f"volumetricFlowRate {share:.9g};"]
+                key, val, extra = "volumetricFlowRate", share / rho if cfg.flow_rate_kind == "mass" else share, []
+            lines = (_f1(key, tab, lambda f, v=val: f"{v * f:.9g}") if tab else [f"{key:<15} {val:.9g};"]) + extra
             u_patch.append(_patch(nm, "type            flowRateInletVelocity;", *lines,
                                   "extrapolateProfile false;", "value           uniform (0 0 0);"))
     elif cfg.bc == "pressure":
         p0 = pk(float(cfg.dp))
         u_in = _ent("type            pressureInletOutletVelocity;", "value           uniform (0 0 0);")
-        if cfg.dp_type == "static":
+        if tab:   # zamanla değişen basınç farkı: uniformTotalPressure / uniformFixedValue
+            p0f = lambda f: f"{pk(float(cfg.dp) * f):.9g}"  # noqa: E731
+            if cfg.dp_type == "static":
+                p_in = _ent("type            uniformFixedValue;", *_f1("uniformValue", tab, p0f),
+                            f"value           uniform {p0:.9g};")
+            else:
+                rho_l = ["rho             rho;", "psi             none;", "gamma           1;"] if comp else []
+                p_in = _ent("type            uniformTotalPressure;", *rho_l, *_f1("p0", tab, p0f),
+                            f"value           uniform {p0:.9g};")
+        elif cfg.dp_type == "static":
             p_in = _ent("type            fixedValue;", f"value           uniform {p0:.9g};")
         elif hm:
             p_in = _ent("type            totalPressure;", "rho             none;", "psi             thermo:psi;",
@@ -326,6 +501,19 @@ def boundary_values(meta: dict, cfg, prof: dict, u_vec: list[float], plan: dict 
         else:
             p_in = _ent("type            totalPressure;", f"p0              uniform {p0:.9g};",
                         f"value           uniform {p0:.9g};")
+
+    if cfg.bc == "fan":
+        pts = parse_fan_curve(cfg.fan_curve)
+        # fanPressure: giriş toplam basıncı = p0 + dp_fan(Q). Q akı birimiyle (sıkıştırılabilir: kg/s), dp şablon birimi.
+        qf = (lambda q: q * rho) if comp else (lambda q: q)
+        df = (lambda d: d) if comp else (lambda d: d / rho)
+        vals_ = " ".join(f"({qf(q):.9g} {df(d):.9g})" for q, d in pts)
+        rho_l = ["rho             rho;", "psi             none;", "gamma           1;"] if comp else []
+        u_in = _ent("type            pressureInletOutletVelocity;", "value           uniform (0 0 0);")
+        p_in = _ent("type            fanPressure;", "direction       in;", *rho_l,
+                    "fanCurve", "{", "    type            table;", f"    values          ({vals_});",
+                    "    outOfBounds     clamp;", "}", f"p0              uniform {pk(0.0):.9g};",
+                    f"value           uniform {pk(0.0):.9g};")
 
     for nm, v in outs.items():
         if nm == "*":
@@ -349,6 +537,10 @@ def boundary_values(meta: dict, cfg, prof: dict, u_vec: list[float], plan: dict 
 
     if comp:
         p_dims, p_init = "[1 -1 -2 0 0 0 0]", f"{pk(p_out if not ext else 0.0):.9g}"
+        if hm and not ext and cfg.bc == "pressure":
+            # iç süpersonik akış (lüle): alan giriş toplam basıncıyla başlar, akış çıkıştan gelen genişleme dalgasıyla
+            # kurulur. Çıkış basıncıyla başlatmak girişte 10:1 sıçrama yaratır -> köşe hücresi patlar (FPE).
+            p_init = f"{pk(float(cfg.dp)):.9g}"
     else:
         p_dims, p_init = "[0 2 -2 0 0 0 0]", "0"
     vals = {
@@ -470,8 +662,12 @@ def bc_label(cfg) -> str:
         txt = f"debi {cfg.flow_rate:.6g} {unit}"
     elif cfg.bc == "pressure":
         txt = f"dP {cfg.dp:g} Pa ({'toplam' if cfg.dp_type != 'static' else 'statik'})"
+    elif cfg.bc == "fan":
+        txt = f"fan eğrisi {cfg.fan_curve} (L/dk:Pa)"
     else:
         txt = f"U {cfg.vel:g} m/s"
+    if getattr(cfg, "inlet_table", ""):
+        txt += f" x f(t) [{cfg.inlet_table}]"
     if cfg.outlet_p:
         txt += f" | çıkış p {cfg.outlet_p}"
     return txt

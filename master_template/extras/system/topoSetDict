@@ -14,28 +14,7 @@ FoamFile
 
 actions
 (
-    {
-        name    rotor;
-        type    cellSet;
-        action  new;
-        source  {{ROT_CELL_SOURCE}};
-{{ROT_CELL_ARGS}}
-    }
-    {
-        name    rotorFaces;
-        type    faceSet;
-        action  new;
-        source  patchToFace;
-        patch   "(wall|body).*";
-    }
-    {
-        name    rotorFaces;
-        type    faceSet;
-        action  subset;
-        source  cellToFace;
-        set     rotor;
-        option  all;
-    }
+{{TOPOSET_ACTIONS}}
 );
 
 // ************************************************************************* //
