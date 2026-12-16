@@ -1,5 +1,5 @@
-"""Raporlama: dP_total/static, coklu cikis debi dagilimi, Cd/Fd, 5 saglik uyarisi, grafikler,
-izole sifir-GPU kesitler, tek dosya report.html + summary.json, Excel kilidine dayanikli atomik results.csv,
+"""Raporlama: dP_total/static, çoklu çıkış debi dağılımı, Cd/Fd, 5 sağlık uyarısı, grafikler,
+izole sıfır-GPU kesitler, tek dosya report.html + summary.json, Excel kilidine dayanıklı atomik results.csv,
 ERROR_DIGEST ve compare raporu.
 """
 from __future__ import annotations
@@ -12,6 +12,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -28,7 +29,7 @@ CSV_COLUMNS = ["timestamp", "run_hash", "case_name", "flow_type", "param_value",
 # postProcessing okuma
 # =============================================================================
 def parse_dat(case: Path, fo_name: str) -> tuple[list[str], list[list]]:
-    """postProcessing/<fo>/<t>/*.dat -> (sutun adlari, satirlar). Yeniden baslatilan kosumlar birlestirilir."""
+    """postProcessing/<fo>/<t>/*.dat -> (sütun adları, satırlar). Yeniden başlatılan koşumlar birleştirilir."""
     base = case / "postProcessing" / fo_name
     if not base.exists():
         return [], []
@@ -73,10 +74,10 @@ def _col(cols: list[str], rows: list[list], name_part: str) -> list[tuple[float,
 
 
 # =============================================================================
-# metrikler + saglik
+# metrikler + sağlık
 # =============================================================================
 def collect_metrics(res, cfg) -> dict:
-    """CaseResult -> fiziksel metrikler (SI) + gecmis serileri."""
+    """CaseResult -> fiziksel metrikler (SI) + geçmiş serileri."""
     case, meta = res.case_dir, res.meta
     rho = cfg.resolved_rho()
     m: dict = {"flow_type": cfg.flow, "velocity_ms": cfg.vel, "rho": rho, "nu": cfg.resolved_nu(),
@@ -172,9 +173,9 @@ def collect_metrics(res, cfg) -> dict:
 
 
 def health_checks(m: dict, cfg) -> list[str]:
-    """5 otomatik muhendislik saglik uyarisi."""
+    """5 otomatik mühendislik sağlık uyarısı."""
     w = []
-    # 1) Yakinsama
+    # 1) Yakınsama
     key = "cd" if cfg.flow == "external" else "delta_p_total_pa"
     hist = m["history"].get(key) or []
     tail = [v for _, v in hist[-50:]]
@@ -182,39 +183,39 @@ def health_checks(m: dict, cfg) -> list[str]:
         mean = sum(tail) / len(tail)
         span = max(tail) - min(tail)
         if mean and span / abs(mean) > 0.01:
-            w.append(f"CONVERGENCE: son 50 iterasyonda {key} %{span / abs(mean) * 100:.1f} degisiyor; "
-                     "--iter artirin veya agi iyilestirin.")
+            w.append(f"CONVERGENCE: son 50 iterasyonda {key} %{span / abs(mean) * 100:.1f} değişiyor; "
+                     "--iter artırın veya ağı iyileştirin.")
     res = m.get("residuals") or []
     if res:
         last = res[-1][1]
         big = {k: v for k, v in last.items() if v > 1e-3}
         if big:
-            w.append("CONVERGENCE: son artiklar 1e-3 ustunde (" +
+            w.append("CONVERGENCE: son artıklar 1e-3 üstünde (" +
                      ", ".join(f"{k}={v:.1e}" for k, v in big.items()) + ").")
-    # 2) Kutle korunumu
+    # 2) Kütle korunumu
     if m.get("mass_err_pct") is not None and m["mass_err_pct"] > 1.0:
-        w.append(f"MASS_BALANCE: giris/cikis debi farki %{m['mass_err_pct']:.2f} (> %1); yakinsama veya ag sorunu.")
+        w.append(f"MASS_BALANCE: giriş/çıkış debi farkı %{m['mass_err_pct']:.2f} (> %1); yakınsama veya ağ sorunu.")
     # 3) Mach
     if cfg.fluid == "air" and cfg.rho is None and (m.get("u_max_ms") or 0) > 100:
-        w.append(f"MACH: max hiz {m['u_max_ms']:.0f} m/s (> 100 m/s, Ma > 0.3); sikistirilamaz varsayim gecersiz.")
-    # 4) Geri akis
+        w.append(f"MACH: max hız {m['u_max_ms']:.0f} m/s (> 100 m/s, Ma > 0.3); sıkıştırılamaz varsayım geçersiz.")
+    # 4) Geri akış
     for o in m.get("outlets", []):
         if o["backflow_pct"] > 0.5:
-            w.append(f"BACKFLOW: '{o['name']}' yuzeyinde %{o['backflow_pct']:.1f} ters akis; cikis kanalini uzatin.")
+            w.append(f"BACKFLOW: '{o['name']}' yüzeyinde %{o['backflow_pct']:.1f} ters akış; çıkış kanalini uzatin.")
     # 5) y+
     yp = m.get("y_plus_avg")
     if yp is not None and cfg.turb != "laminar":
         if cfg.turb == "kEpsilon" and yp < 30:
-            w.append(f"YPLUS: ortalama y+ = {yp:.1f}; kEpsilon duvar fonksiyonu icin y+ > 30 olmali.")
+            w.append(f"YPLUS: ortalama y+ = {yp:.1f}; kEpsilon duvar fonksiyonu için y+ > 30 olmalı.")
         elif 5 < yp < 30:
-            w.append(f"YPLUS: ortalama y+ = {yp:.1f} tampon bolgede (5-30); sinir tabakasi dogrulugu dusuk.")
+            w.append(f"YPLUS: ortalama y+ = {yp:.1f} tampon bölgede (5-30); sınır tabakası doğruluğu düşük.")
         elif yp > 300:
-            w.append(f"YPLUS: ortalama y+ = {yp:.0f} (> 300); duvar agi cok kaba.")
+            w.append(f"YPLUS: ortalama y+ = {yp:.0f} (> 300); duvar ağı çok kaba.")
     return w
 
 
 # =============================================================================
-# grafikler (ana surec, Agg) + kesitler (izole alt surec)
+# grafikler (ana süreç, Agg) + kesitler (izole alt süreç)
 # =============================================================================
 def _png_b64(fig) -> str:
     buf = io.BytesIO()
@@ -237,9 +238,9 @@ def make_plots(m: dict, cfg) -> dict:
             xs = [it for it, r in res if f in r]
             ys = [r[f] for it, r in res if f in r]
             ax.semilogy(xs, ys, label=f, lw=1.2)
-        ax.set_xlabel("Iterasyon")
-        ax.set_ylabel("Baslangic artigi")
-        ax.set_title("Artiklar")
+        ax.set_xlabel("İterasyon")
+        ax.set_ylabel("Başlangıç artığı")
+        ax.set_title("Artıklar")
         ax.grid(True, which="both", alpha=0.3)
         ax.legend(fontsize=8, ncol=3)
         out["residuals"] = _png_b64(fig)
@@ -248,9 +249,9 @@ def make_plots(m: dict, cfg) -> dict:
     if hist:
         fig, ax = plt.subplots(figsize=(6.4, 3.4))
         ax.plot([t for t, _ in hist], [v for _, v in hist], color="#1f6feb", lw=1.4)
-        ax.set_xlabel("Iterasyon")
+        ax.set_xlabel("İterasyon")
         ax.set_ylabel("Cd" if key == "cd" else "dP_total [Pa]")
-        ax.set_title("Hedef metrik gecmisi")
+        ax.set_title("Hedef metrik geçmişi")
         ax.grid(True, alpha=0.3)
         if len(hist) > 20:
             vals = [v for _, v in hist[len(hist) // 5:]]
@@ -266,14 +267,14 @@ def make_plots(m: dict, cfg) -> dict:
         for b, s in zip(bars, shares):
             ax.text(b.get_x() + b.get_width() / 2, b.get_height(), f"%{s:.1f}", ha="center", va="bottom", fontsize=9)
         ax.set_ylabel("Debi payi [%]")
-        ax.set_title("Cikis debi dagilimi")
+        ax.set_title("Çıkış debi dağılımı")
         ax.grid(True, axis="y", alpha=0.3)
         out["splits"] = _png_b64(fig)
     return out
 
 
 def slice_images(case: Path, meta: dict, cfg, timeout: float = 20.0) -> tuple[dict, str | None]:
-    """Merkez duzlem U ve p konturlari. VTK sizintisina karsi 20 sn zaman asimli ayri surecte."""
+    """Merkez düzlem U ve p konturlari. VTK sızıntısına karşı 20 sn zaman aşımlı ayrı süreçte."""
     args = {"cmd": "slice", "case": str(case), "rho": cfg.resolved_rho(), "flow": cfg.flow,
             "bbox_min": meta["bbox_min"], "bbox_max": meta["bbox_max"],
             "flow_dir": meta.get("flow_dir"), "out": str(case / "slices")}
@@ -302,7 +303,7 @@ def _slice_worker(a: dict) -> dict:
     reader = pv.OpenFOAMReader(str(case / "case.foam"))
     times = reader.time_values
     if len(times) == 0:
-        raise RuntimeError("zaman klasoru yok")
+        raise RuntimeError("zaman klasörü yok")
     reader.set_active_time_value(times[-1])
     reader.disable_all_patch_arrays()
     reader.enable_patch_array("internalMesh")
@@ -321,7 +322,7 @@ def _slice_worker(a: dict) -> dict:
     origin = (bmin + bmax) / 2 + np.array([1.37e-5, 2.11e-5, 1.73e-5])
     sl = mesh.slice(normal=normal, origin=origin).triangulate()
     if sl.n_cells == 0:
-        raise RuntimeError("kesit bos")
+        raise RuntimeError("kesit boş")
     axes = [i for i in range(3) if i != normal_ax]
     pts = np.asarray(sl.points)
     tris = np.asarray(sl.faces).reshape(-1, 4)[:, 1:]
@@ -357,9 +358,9 @@ def _slice_worker(a: dict) -> dict:
 
 
 def view3d_data(case: Path, meta: dict, cfg, out: Path, timeout: float = 90.0) -> str | None:
-    """Etkilesimli 3B sonuc verisi (duvar basinci, 3 eksen kesiti, akim cizgileri) -> view3d.npz.
+    """Etkileşimli 3B sonuç verisi (duvar basıncı, 3 eksen kesiti, akım çizgileri) -> view3d.npz.
 
-    Ayri, zaman asimli alt surecte calisir; basarisizlik yalnizca uyari dondurur (analizi bozmaz).
+    Ayrı, zaman aşımlı alt süreçte çalışır; başarısızlık yalnızca uyarı döndürür (analizi bozmaz).
     """
     args = {"cmd": "view3d", "case": str(case), "rho": cfg.resolved_rho(), "flow": cfg.flow,
             "bbox_min": meta["bbox_min"], "bbox_max": meta["bbox_max"], "flow_dir": meta.get("flow_dir"),
@@ -377,7 +378,7 @@ V3D_MAX_TRI = 120_000
 
 
 def _poly_arrays(poly, fields: dict, rho: float):
-    """PolyData -> (noktalar [mm] float32, uclgenler int32, {alan: deger float32}) ."""
+    """PolyData -> (noktalar [mm] float32, üçgenler int32, {alan: değer float32}) ."""
     import numpy as np
     poly = poly.triangulate()
     if poly.n_cells > V3D_MAX_TRI:
@@ -403,7 +404,7 @@ def _view3d_worker(a: dict) -> dict:
     rho = float(a["rho"])
     reader = pv.OpenFOAMReader(str(case / "case.foam"))
     if len(reader.time_values) == 0:
-        raise RuntimeError("zaman klasoru yok")
+        raise RuntimeError("zaman klasörü yok")
     reader.set_active_time_value(reader.time_values[-1])
     reader.enable_all_patch_arrays()
     reader.cell_to_point_creation = True
@@ -423,7 +424,7 @@ def _view3d_worker(a: dict) -> dict:
     out: dict = {}
     fields = {"U": "U", "p": "p"}
 
-    # duvar / cisim yuzeyi (basinc renkli)
+    # duvar / cisim yüzeyi (basınç renkli)
     walls = []
     if bnd is not None:
         for nm in bnd.keys():
@@ -451,7 +452,7 @@ def _view3d_worker(a: dict) -> dict:
         except Exception:  # noqa: BLE001 - bir kesit basarisizsa digerleri devam eder
             continue
 
-    # akim cizgileri
+    # akım çizgileri
     try:
         rng = np.random.default_rng(1)
         if ext_flow:
@@ -474,7 +475,7 @@ def _view3d_worker(a: dict) -> dict:
                 c = np.array(pinfo["center"])
                 pick = c + (pick - c) * 0.92 + inward * 0.02 * pinfo["dh_m"]
                 seeds.append(pick)
-            # ic hacimden rastgele tohumlar (iki yonlu): carpma/ayrilma bolgelerinde kopan cizgileri tamamlar
+            # iç hacimden rastgele tohumlar (iki yönlü): çarpma/ayrılma bölgelerinde kopan çizgileri tamamlar
             cc = np.asarray(mesh.cell_centers().points)
             seeds.append(cc[rng.choice(len(cc), min(len(cc), 80), replace=False)])
             seeds = np.vstack(seeds)
@@ -491,7 +492,7 @@ def _view3d_worker(a: dict) -> dict:
                 spd = np.linalg.norm(np.asarray(st.point_data["U"]), axis=1)
                 conn = np.asarray(st.lines)
                 diag = float(np.linalg.norm(ext))
-                try:  # izleyici alan disina adim atabilir: hacim disindaki noktalar cizgiyi keser
+                try:  # izleyici alan dışına adım atabilir: hacim dışındaki noktalar çizgiyi keser
                     ok_pt = np.asarray(sm.find_containing_cell(pts)) >= 0
                 except Exception:  # noqa: BLE001
                     ok_pt = np.ones(len(pts), bool)
@@ -503,7 +504,7 @@ def _view3d_worker(a: dict) -> dict:
                     if n < 2:
                         continue
                     seg = pts[ids]
-                    # buyuk sicramalari (alan disina tasan / birlesik cizgi parcasi) kes
+                    # büyük sıçramaları (alan dışına tasan / birleşik çizgi parçası) kes
                     jump = np.linalg.norm(np.diff(seg, axis=0), axis=1) > 0.04 * diag
                     for part in np.split(np.arange(n), np.where(jump)[0] + 1):
                         part = part[ok_pt[ids][part]]
@@ -520,7 +521,7 @@ def _view3d_worker(a: dict) -> dict:
         pass
 
     if not out:
-        raise RuntimeError("3B veri uretilemedi (yuzey/kesit bos)")
+        raise RuntimeError("3B veri üretilemedi (yüzey/kesit boş)")
     info = {"flow": a["flow"], "rho": rho, "units": "mm", "layers": sorted(k for k in out)}
     dst = Path(a["out"])
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -548,7 +549,7 @@ code{background:#eef1f4;padding:1px 4px;border-radius:4px}"""
 
 
 def fmt(v, nd=3, unit=""):
-    """Anlamli basamakli gosterim: 1.318 / 37.55 / 2,662 / 3.2e-07."""
+    """Anlamlı basamaklı gösterim: 1.318 / 37.55 / 2,662 / 3.2e-07."""
     if v is None or (isinstance(v, float) and not math.isfinite(v)):
         return "-"
     if isinstance(v, (int, float)):
@@ -573,7 +574,10 @@ def build_summary(name: str, cfg, res, m: dict, warnings: list[str], plots: dict
             "param_value": cfg.param_value, "mesh_levels": [res.plan["lmin"], res.plan["lmax"]],
             "background_cells": res.plan["n"], "layers": res.mesh.get("layers"),
             "extract_fluid": getattr(cfg, "extract_fluid", "auto"),
-            "fluid_extracted": res.meta.get("fluid_extracted")},
+            "fluid_extracted": res.meta.get("fluid_extracted"),
+            "simplify": getattr(cfg, "simplify", "auto"), "simplified": res.meta.get("simplified"),
+            "mesh_parallel": res.mesh.get("parallel", 1)},
+        "notes": list(res.meta.get("notes", [])),
         "metrics": {k: v for k, v in m.items() if k not in ("history", "residuals")},
         "mesh": {k: v for k, v in res.mesh.items() if k != "patch_faces"},
         "warnings": warnings, "slice_error": slice_err,
@@ -586,30 +590,30 @@ def write_report(dest: Path, s: dict) -> Path:
     ext = st["flow"] == "external"
     cards = []
     if ext:
-        cards += [("Surukleme katsayisi C<sub>d</sub>", fmt(m.get("cd"), 4)),
-                  ("Surukleme kuvveti F<sub>d</sub>", fmt(m.get("fd_n"), 4, "N")),
+        cards += [("Sürükleme katsayısı C<sub>d</sub>", fmt(m.get("cd"), 4)),
+                  ("Sürükleme kuvveti F<sub>d</sub>", fmt(m.get("fd_n"), 4, "N")),
                   ("A<sub>ref</sub>", fmt((m.get("aref_m2") or 0) * 1e4, 4, "cm²"))]
     else:
         cards += [("&Delta;P<sub>total</sub> (ana metrik)", fmt(m.get("delta_p_total_pa"), 4, "Pa")),
                   ("&Delta;P<sub>static</sub>", fmt(m.get("delta_p_static_pa"), 4, "Pa")),
                   ("Debi", fmt(m.get("flow_lpm"), 4, "L/dk")),
-                  ("Kutle hatasi", fmt(m.get("mass_err_pct"), 2, "%"))]
+                  ("Kütle hatası", fmt(m.get("mass_err_pct"), 2, "%"))]
     cards += [("Reynolds", fmt(m.get("reynolds"), 4)), ("max |U|", fmt(m.get("u_max_ms"), 3, "m/s")),
-              ("y+ ort.", fmt(m.get("y_plus_avg"), 3)), ("Hucre", fmt(m.get("mesh_cells", 0)))]
+              ("y+ ort.", fmt(m.get("y_plus_avg"), 3)), ("Hücre", fmt(m.get("mesh_cells", 0)))]
     card_html = "".join(f'<div class="card"><div class="k">{k}</div><div class="v">{v}</div></div>' for k, v in cards)
     warn_html = "".join(f'<div class="warn">{html.escape(w)}</div>' for w in s["warnings"]) or \
-        '<div class="ok">Tum saglik denetimleri gecti (yakinsama, kutle, Mach, geri akis, y+).</div>'
+        '<div class="ok">Tüm sağlık denetimleri geçti (yakınsama, kütle, Mach, geri akış, y+).</div>'
     port_html = ""
     if not ext and m.get("outlets"):
-        rows = "".join(f"<tr><td>{html.escape(i['name'])}</td><td>giris</td><td>{fmt(i['flow_lpm'], 4)}</td><td>100</td>"
+        rows = "".join(f"<tr><td>{html.escape(i['name'])}</td><td>giriş</td><td>{fmt(i['flow_lpm'], 4)}</td><td>100</td>"
                        f"<td>{fmt(i.get('p_total_pa'), 4)}</td><td>{fmt(i.get('p_static_pa'), 4)}</td><td>-</td></tr>"
                        for i in m.get("inlets", []))
-        rows += "".join(f"<tr><td>{html.escape(o['name'])}</td><td>cikis</td><td>{fmt(o['flow_lpm'], 4)}</td>"
+        rows += "".join(f"<tr><td>{html.escape(o['name'])}</td><td>çıkış</td><td>{fmt(o['flow_lpm'], 4)}</td>"
                         f"<td>{fmt(o['share_pct'], 3)}</td><td>{fmt(o.get('p_total_pa'), 4)}</td>"
                         f"<td>{fmt(o.get('p_static_pa'), 4)}</td><td>{fmt(o['backflow_pct'], 2)}</td></tr>"
                         for o in m["outlets"])
-        port_html = ("<h2>Giris / cikis debi dagilimi</h2><table><tr><th>Yama</th><th>Tip</th><th>Debi [L/dk]</th>"
-                     "<th>%Q</th><th>P<sub>0</sub> [Pa]</th><th>p [Pa]</th><th>Ters akis [%]</th></tr>" + rows + "</table>")
+        port_html = ("<h2>Giriş / çıkış debi dağılımı</h2><table><tr><th>Yama</th><th>Tip</th><th>Debi [L/dk]</th>"
+                     "<th>%Q</th><th>P<sub>0</sub> [Pa]</th><th>p [Pa]</th><th>Ters akış [%]</th></tr>" + rows + "</table>")
     settings_rows = "".join(f"<tr><th>{html.escape(k)}</th><td>{html.escape(str(v))}</td></tr>" for k, v in st.items())
     mesh = s["mesh"]
     imgs = s["images"]
@@ -617,24 +621,25 @@ def write_report(dest: Path, s: dict) -> Path:
                         ("plot_metric", "plot_residuals", "plot_splits") if k in imgs)
     slice_html = "".join(f'<img src="data:image/png;base64,{imgs[k]}">' for k in ("slice_U", "slice_p") if k in imgs)
     if s.get("slice_error"):
-        slice_html += f'<div class="warn">[WARN] 3B kesit atlandi: {html.escape(s["slice_error"])}</div>'
+        slice_html += f'<div class="warn">[WARN] 3B kesit atlandı: {html.escape(s["slice_error"])}</div>'
     doc = f"""<!DOCTYPE html><html lang="tr"><head><meta charset="utf-8">
 <title>CFD Raporu - {html.escape(s['case_name'])}</title><style>{CSS}</style></head><body><div class="wrap">
 <h1>CFD Raporu: {html.escape(s['case_name'])}</h1>
-<div class="sub">{html.escape(s['timestamp'])} &middot; {'Dis akis' if ext else 'Ic akis'} &middot; {html.escape(st['fluid'])}
+<div class="sub">{html.escape(s['timestamp'])} &middot; {'Dış akış' if ext else 'İç akış'} &middot; {html.escape(st['fluid'])}
  &middot; {html.escape(st['turb'])} &middot; kalite {html.escape(st['quality'])} &middot; imza <code>{html.escape(s['run_hash'])}</code></div>
 <div class="cards">{card_html}</div>
-<h2>Saglik denetimleri</h2>{warn_html}
+<h2>Sağlık denetimleri</h2>{warn_html}
+{"".join(f'<div class="sub">[INFO] {html.escape(n)}</div>' for n in s.get("notes", []))}
 {port_html}
 <h2>Grafikler</h2><div class="grid">{plot_html or '<div class="sub">Grafik verisi yok.</div>'}</div>
 <h2>Merkez kesitler</h2><div class="grid">{slice_html or '<div class="sub">Kesit yok.</div>'}</div>
-<h2>Ag</h2><table><tr><th>Hucre</th><td>{mesh.get('cells')}</td></tr>
+<h2>Ağ</h2><table><tr><th>Hücre</th><td>{mesh.get('cells')}</td></tr>
 <tr><th>Max skewness</th><td>{fmt(mesh.get('max_skew'), 3)}</td></tr>
 <tr><th>Max non-orthogonality</th><td>{fmt(mesh.get('max_nonortho'), 3)}</td></tr>
-<tr><th>Sinir tabakasi</th><td>{'var' if mesh.get('layers') else 'yok'}</td></tr></table>
-<h2>Ayarlar (tam seffaflik)</h2><table>{settings_rows}</table>
-<p class="sub">P<sub>0</sub>: kutle agirlikli toplam basinc (p&middot;&rho; + &frac12;&rho;|U|&sup2;). &Delta;P<sub>total</sub> difuzor ve
-kesit degisimlerinde yaniltici negatif deger vermeyen gercek kayiptir. Cikislarda p = 0 (ayni ortam basinci) varsayilir.</p>
+<tr><th>Sınır tabakası</th><td>{'var' if mesh.get('layers') else 'yok'}</td></tr></table>
+<h2>Ayarlar (tam şeffaflık)</h2><table>{settings_rows}</table>
+<p class="sub">P<sub>0</sub>: kütle ağırlıklı toplam basınç (p&middot;&rho; + &frac12;&rho;|U|&sup2;). &Delta;P<sub>total</sub> difüzör ve
+kesit değişimlerinde yanıltıcı negatif değer vermeyen gerçek kayıptır. Çıkışlarda p = 0 (aynı ortam basıncı) varsayılır.</p>
 </div></body></html>"""
     p = dest / "report.html"
     _atomic_write_text(p, doc)
@@ -660,7 +665,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 # =============================================================================
-# results.csv (Excel kilidine dayanikli)
+# results.csv (Excel kilidine dayanıklı)
 # =============================================================================
 def _pending_path(main: Path) -> Path:
     return main.with_name("results_pending.csv")
@@ -688,7 +693,7 @@ def _write_csv_atomic(path: Path, rows: list[dict]) -> None:
 
 
 def merge_pending(main: Path = RESULTS_CSV) -> int:
-    """Bekleyen kayitlari (Excel kilidi kalkinca) ana results.csv'ye tasir."""
+    """Bekleyen kayıtları (Excel kilidi kalkinca) ana results.csv'ye taşır."""
     pend = _pending_path(main)
     if not pend.exists():
         return 0
@@ -701,8 +706,16 @@ def merge_pending(main: Path = RESULTS_CSV) -> int:
         return -1
 
 
+_CSV_LOCK = threading.Lock()  # paralel vakalar aynı süreçte results.csv'ye yazar
+
+
 def append_result(row: dict, main: Path = RESULTS_CSV, echo=print) -> str:
-    """Satiri atomik ekler. Dosya kilitliyse results_pending.csv'ye yazar; asla cokmez."""
+    """Satırı atomik ekler (is parçacığı güvenli). Dosya kilitliyse results_pending.csv'ye yazar; asla çökmez."""
+    with _CSV_LOCK:
+        return _append_result(row, main, echo)
+
+
+def _append_result(row: dict, main: Path, echo) -> str:
     row = {k: _csv_val(row.get(k, "")) for k in CSV_COLUMNS}
     merge_pending(main)
     try:
@@ -719,10 +732,10 @@ def append_result(row: dict, main: Path = RESULTS_CSV, echo=print) -> str:
                 if new:
                     w.writeheader()
                 w.writerow(row)
-            echo(f"[WARN] {main.name} kilitli (Excel acik?); kayit {pend.name} dosyasina yazildi, sonra birlestirilecek.")
+            echo(f"[WARN] {main.name} kilitli (Excel açık?); kayıt {pend.name} dosyasına yazıldı, sonra birleştirilecek.")
             return str(pend)
         except OSError as e:
-            echo(f"[WARN] Sonuc kaydi yazilamadi: {e}")
+            echo(f"[WARN] Sonuç kaydı yazılamadı: {e}")
             return ""
 
 
@@ -744,7 +757,7 @@ def find_cached(run_hash: str, runs_dir: Path, main: Path = RESULTS_CSV) -> dict
         if r.get("run_hash") == run_hash and r.get("status") == "OK":
             d = runs_dir / r["case_name"]
             if (d / "report.html").exists() and (d / "summary.json").exists():
-                try:  # klasor ayni adla farkli parametrelerle ezilmis olabilir: imza eslesmeli
+                try:  # klasör aynı adla farklı parametrelerle ezilmiş olabilir: imza eşleşmeli
                     if json.loads((d / "summary.json").read_text(encoding="utf-8")).get("run_hash") == run_hash:
                         return r
                 except (OSError, ValueError):
@@ -783,7 +796,7 @@ def error_digest(err: CFDError, case: str) -> str:
             f"CASE      : {case}\n"
             f"REASON    : {reason}\n"
             f"LAST_LINES: {last}\n"
-            f"FIX_HINT  : {err.hint or 'runs/' + case + '/logs icindeki log dosyalarini inceleyin.'}")
+            f"FIX_HINT  : {err.hint or 'runs/' + case + '/logs içindeki log dosyalarını inceleyin.'}")
 
 
 # =============================================================================
@@ -795,19 +808,19 @@ def compare_cases(case_dirs: list[Path], out: Path) -> Path:
         p = d / "summary.json"
         if not p.exists():
             raise CFDError("COMPARE", f"summary.json yok: {d}", code="NO_SUMMARY",
-                           hint="Vaka adini kontrol edin (runs/ altindaki klasor adi) veya once 'run' calistirin.")
+                           hint="Vaka adını kontrol edin (runs/ altındaki klasör adı) veya önce 'run' çalıştırın.")
         sums.append(json.loads(p.read_text(encoding="utf-8")))
     ext = all(s["settings"]["flow"] == "external" for s in sums)
-    rows = [("Akis", lambda s: s["settings"]["flow"]), ("Hiz [m/s]", lambda s: s["settings"]["velocity_ms"]),
+    rows = [("Akış", lambda s: s["settings"]["flow"]), ("Hız [m/s]", lambda s: s["settings"]["velocity_ms"]),
             ("Parametre", lambda s: s["settings"].get("param_value") or "-"),
-            ("Kalite", lambda s: s["settings"]["quality"]), ("Turbulans", lambda s: s["settings"]["turb"])]
+            ("Kalite", lambda s: s["settings"]["quality"]), ("Türbülans", lambda s: s["settings"]["turb"])]
     key = "cd" if ext else "delta_p_total_pa"
     metric_rows = ([("C<sub>d</sub>", "cd", 4), ("F<sub>d</sub> [N]", "fd_n", 4)] if ext else
                    [("&Delta;P<sub>total</sub> [Pa]", "delta_p_total_pa", 4),
                     ("&Delta;P<sub>static</sub> [Pa]", "delta_p_static_pa", 4),
-                    ("Debi [L/dk]", "flow_lpm", 4), ("Kutle hatasi [%]", "mass_err_pct", 2)]) + \
+                    ("Debi [L/dk]", "flow_lpm", 4), ("Kütle hatası [%]", "mass_err_pct", 2)]) + \
         [("Reynolds", "reynolds", 4), ("max |U| [m/s]", "u_max_ms", 3), ("y+ ort.", "y_plus_avg", 3),
-         ("Hucre", "mesh_cells", 6)]
+         ("Hücre", "mesh_cells", 6)]
     vals = [s["metrics"].get(key) for s in sums]
     valid = [v for v in vals if isinstance(v, (int, float))]
     best = min(valid) if valid else None
@@ -822,20 +835,20 @@ def compare_cases(case_dirs: list[Path], out: Path) -> Path:
             cells.append(f"<td{style}>{fmt(v, nd)}</td>")
         body += f"<tr><th>{lbl}</th>{''.join(cells)}</tr>"
     if not ext:
-        body += "<tr><th>Cikis paylari</th>" + "".join(
+        body += "<tr><th>Çıkış paylari</th>" + "".join(
             "<td>" + ", ".join(f"{o['name']} %{o['share_pct']:.1f}" for o in s["metrics"].get("outlets", [])) + "</td>"
             for s in sums) + "</tr>"
-    body += "<tr><th>Uyarilar</th>" + "".join(
+    body += "<tr><th>Uyarılar</th>" + "".join(
         "<td>" + (html.escape(", ".join(w.split(":")[0] for w in s["warnings"])) or "yok") + "</td>" for s in sums) + "</tr>"
     img_rows = ""
-    for k, lbl in (("slice_U", "Hiz kesiti"), ("slice_p", "Basinc kesiti"), ("plot_metric", "Hedef metrik")):
+    for k, lbl in (("slice_U", "Hız kesiti"), ("slice_p", "Basınç kesiti"), ("plot_metric", "Hedef metrik")):
         if any(k in s["images"] for s in sums):
             img_rows += f"<h2>{lbl}</h2><div class='grid'>" + "".join(
                 f"<div><div class='sub'>{html.escape(s['case_name'])}</div>" +
                 (f"<img src='data:image/png;base64,{s['images'][k]}'>" if k in s["images"] else "<div class='sub'>yok</div>")
                 + "</div>" for s in sums) + "</div>"
-    doc = f"""<!DOCTYPE html><html lang="tr"><head><meta charset="utf-8"><title>CFD Kiyaslama</title>
-<style>{CSS}</style></head><body><div class="wrap"><h1>Tasarim kiyaslamasi</h1>
+    doc = f"""<!DOCTYPE html><html lang="tr"><head><meta charset="utf-8"><title>CFD Kıyaslama</title>
+<style>{CSS}</style></head><body><div class="wrap"><h1>Tasarım kıyaslaması</h1>
 <div class="sub">{time.strftime('%Y-%m-%d %H:%M')} &middot; {len(sums)} vaka &middot; yesil: en iyi {'Cd' if ext else 'dP_total'}</div>
 <h2>Metrikler</h2><table>{head}{body}</table>{img_rows}</div></body></html>"""
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -844,7 +857,7 @@ def compare_cases(case_dirs: list[Path], out: Path) -> Path:
 
 
 def write_opt_report(out: Path, base: str, log: list[dict], key: str, lo, hi, args) -> Path:
-    """Optimizasyon gecmisi: degerlendirme tablosu + hedef/en iyi egrisi."""
+    """Optimizasyon geçmişi: değerlendirme tablosu + hedef/en iyi eğrisi."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -852,7 +865,7 @@ def write_opt_report(out: Path, base: str, log: list[dict], key: str, lo, hi, ar
     img = ""
     if valid:
         fig, ax = plt.subplots(figsize=(7, 3.4))
-        ax.plot([e["eval"] for e in valid], [e["value"] for e in valid], "o", color="#1f6feb", label="degerlendirme")
+        ax.plot([e["eval"] for e in valid], [e["value"] for e in valid], "o", color="#1f6feb", label="değerlendirme")
         best, xs, ys = None, [], []
         for e in log:
             if e["status"] == "OK":
@@ -865,7 +878,7 @@ def write_opt_report(out: Path, base: str, log: list[dict], key: str, lo, hi, ar
         if n_exp:
             ax.axvline(n_exp + 0.5, color="#888", ls="--", lw=1)
             ax.text(n_exp + 0.6, ax.get_ylim()[1], "yerel arama", va="top", fontsize=8, color="#555")
-        ax.set_xlabel("Degerlendirme")
+        ax.set_xlabel("Değerlendirme")
         ax.set_ylabel(key)
         ax.grid(True, alpha=0.3)
         ax.legend(fontsize=8)
@@ -874,15 +887,15 @@ def write_opt_report(out: Path, base: str, log: list[dict], key: str, lo, hi, ar
     hl = ' style="background:#dafbe1;font-weight:600"'
     rows = "".join(
         f"<tr{hl if e is best_e else ''}><td>{e['eval']}</td>"
-        f"<td>{'kesif (LHS)' if e['phase'] == 'explore' else 'yerel'}</td><td>{html.escape(str(e['params']))}</td>"
+        f"<td>{'keşif (LHS)' if e['phase'] == 'explore' else 'yerel'}</td><td>{html.escape(str(e['params']))}</td>"
         f"<td>{'FAILED' if e['status'] != 'OK' else fmt(e['value'], 6)}</td>"
         f"<td><a href='{html.escape(e['case'])}/report.html'>{html.escape(e['case'])}</a></td></tr>" for e in log)
     doc = f"""<!DOCTYPE html><html lang="tr"><head><meta charset="utf-8"><title>Optimizasyon - {html.escape(base)}</title>
 <style>{CSS}</style></head><body><div class="wrap"><h1>Optimizasyon: {html.escape(base)}</h1>
-<div class="sub">{html.escape(str(args.script))} &middot; sinirlar {lo} - {hi} &middot; hedef: {html.escape(key)} (minimize)
- &middot; butce {args.evals} &middot; kalite {args.quality}</div>
-<h2>Gecmis</h2>{img or '<div class="sub">Gecerli degerlendirme yok.</div>'}
-<h2>Degerlendirmeler</h2><table><tr><th>#</th><th>Asama</th><th>Parametreler</th><th>{html.escape(key)}</th><th>Rapor</th></tr>{rows}</table>
+<div class="sub">{html.escape(str(args.script))} &middot; sınırlar {lo} - {hi} &middot; hedef: {html.escape(key)} (minimize)
+ &middot; bütçe {args.evals} &middot; kalite {args.quality}</div>
+<h2>Geçmiş</h2>{img or '<div class="sub">Geçerli değerlendirme yok.</div>'}
+<h2>Değerlendirmeler</h2><table><tr><th>#</th><th>Aşama</th><th>Parametreler</th><th>{html.escape(key)}</th><th>Rapor</th></tr>{rows}</table>
 </div></body></html>"""
     _atomic_write_text(out, doc)
     return out

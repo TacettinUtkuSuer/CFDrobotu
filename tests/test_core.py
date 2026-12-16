@@ -1,4 +1,4 @@
-"""OpenFOAM gerektirmeyen hizli birim testleri:  python -m unittest discover -s tests -v"""
+"""OpenFOAM gerektirmeyen hızlı birim testleri:  python -m unittest discover -s tests -v"""
 import csv
 import os
 import sys
@@ -37,13 +37,13 @@ class TestWatchdog(unittest.TestCase):
         self.assertIsNone(self.w("trapFpe: Floating point exception trapping enabled (FOAM_SIGFPE)."))
 
     def test_fpe(self):
-        self.assertIn("iraksama", self.w("#0  Foam::error::printStack(Foam::Ostream&) Floating point exception"))
+        self.assertIn("ıraksama", self.w("#0  Foam::error::printStack(Foam::Ostream&) Floating point exception"))
 
     def test_nan_residual(self):
         self.assertIn("NaN", self.w("smoothSolver:  Solving for Ux, Initial residual = nan, Final residual = nan"))
 
     def test_continuity_blowup(self):
-        self.assertIn("sureklilik", self.w("time step continuity errors : sum local = 12.5, global = 1, cumulative = 3"))
+        self.assertIn("süreklilik", self.w("time step continuity errors : sum local = 12.5, global = 1, cumulative = 3"))
         self.assertIsNone(self.w("time step continuity errors : sum local = 0.0019, global = -4e-06, cumulative = 0"))
 
     def test_velocity_blowup(self):
@@ -88,7 +88,7 @@ class TestCsvAtomic(unittest.TestCase):
 
 class TestDigestAndCli(unittest.TestCase):
     def test_digest_has_five_fields(self):
-        d = R.error_digest(CFDError("MESH", "sizinti", hint="CAD'i kontrol et", last_lines=["a", "b", "c", "d"],
+        d = R.error_digest(CFDError("MESH", "sızıntı", hint="CAD'i kontrol et", last_lines=["a", "b", "c", "d"],
                                     code="MESH_LEAK"), "boru")
         lines = d.splitlines()
         self.assertEqual(len(lines), 6)

@@ -1,50 +1,54 @@
-# 03 — REPORT READER (sonuc yorumlama)
+# 03 — REPORT READER (sonuç yorumlama)
 
-## results.csv sutunlari
+## results.csv sütunları
 `timestamp, run_hash, case_name, flow_type, param_value, fluid, quality, turb_model, velocity_ms,
 delta_p_total_pa, delta_p_static_pa, cd, fd_n, u_max_ms, flow_lpm, mass_err_pct, reynolds, y_plus_avg,
 outlet_splits, mesh_cells, warnings, status`
-- `delta_p_total_pa`: ANA METRIK. Kutle agirlikli toplam basinc kaybi (giris P0 - cikis P0). Daima >= 0 olmali.
-- `delta_p_static_pa`: yardimci. Difuzorde negatif olabilir (basinc geri kazanimi) — bu kayip degildir.
-- `outlet_splits`: `outlet_1:49.8%;outlet_2:50.2%` — toplam debideki paylar. Cikislar ayni ortam basincina (p=0) acilir.
-- `cd`, `fd_n`: dis akis surukleme katsayisi ve kuvveti (Aref = akisa dik izdusum alani).
-- `warnings`: saglik uyari kodlari; `status`: OK | FAILED.
+- `delta_p_total_pa`: ANA METRIK. Kütle ağırlıklı toplam basınç kaybı (giriş P0 - çıkış P0). Daima >= 0 olmalı.
+- `delta_p_static_pa`: yardımcı. Difüzörde negatif olabilir (basınç geri kazanımı) — bu kayıp değildir.
+- `outlet_splits`: `outlet_1:49.8%;outlet_2:50.2%` — toplam debideki paylar. Çıkışlar aynı ortam basıncına (p=0) açılır.
+- `cd`, `fd_n`: dış akış sürükleme katsayısı ve kuvveti (Aref = akışa dik izdüşüm alanı).
+- `warnings`: sağlık uyarı kodları; `status`: OK | FAILED.
 
-## 5 saglik uyarisi
-| kod | anlami | ne yapmali |
+## 5 sağlık uyarısı
+| kod | anlamı | ne yapmalı |
 |-----|--------|------------|
-| CONVERGENCE | son 50 iterde hedef > %1 oynuyor veya artik > 1e-3 | `--iter` artir; kaliteyi degistir |
-| MASS_BALANCE | giris/cikis debi farki > %1 | yakinsama yetersiz veya ag sorunlu; fine dene |
-| MACH | havada max hiz > 100 m/s | sikistirilamaz varsayim gecersiz; sonuc guvenilmez |
-| BACKFLOW | bir cikista > %0.5 ters akis | cikis kanalini uzat (en az 3-5 cap) |
-| YPLUS | y+ 5-30 (tampon) veya > 300; kEpsilon icin < 30 | fine (katman) dene; goreli kiyasta tolere edilebilir |
-Ek bilgi kodlari: `MESH_RESOLUTION` (hedef cozunurluk tutmadi), `FAST_QUALITY` (Cd goreli), `LAYERS_DROPPED`
-(katmanli ag kotu, katmansiz kullanildi), `MPI_FALLBACK` (tek cekirdege dusuldu), `POTENTIAL_SKIPPED`.
-`[INFO] FLUID_EXTRACTED`: cidarli parcadan ic hacim cikarildi (hacimler yazilir; hata degildir).
+| CONVERGENCE | son 50 iterde hedef > %1 oynuyor veya artık > 1e-3 | `--iter` artır; kaliteyi değiştir |
+| MASS_BALANCE | giriş/çıkış debi farkı > %1 | yakınsama yetersiz veya ağ sorunlu; fine dene |
+| MACH | havada max hız > 100 m/s | sıkıştırılamaz varsayım geçersiz; sonuç güvenilmez |
+| BACKFLOW | bir çıkışta > %0.5 ters akış | çıkış kanalini uzat (en az 3-5 çap) |
+| YPLUS | y+ 5-30 (tampon) veya > 300; kEpsilon için < 30 | fine (katman) dene; göreli kıyasta tolere edilebilir |
+Ek bilgi kodları: `MESH_RESOLUTION` (hedef çözünürlük tutmadi), `FAST_QUALITY` (Cd göreli), `LAYERS_DROPPED`
+(katmanlı ağ kötü, katmansız kullanıldı), `MPI_FALLBACK` (tek çekirdeğe düşüldü), `MESH_MPI_FALLBACK` (paralel ağ başarısız, seri ağ kullanıldı;
+sonuç geçerli), `SIMPLIFY_SKIPPED` (STL girdisi sadeleştirilemez), `POTENTIAL_SKIPPED`.
+`[INFO] FLUID_EXTRACTED`: cidarlı parçadan iç hacim çıkarıldı (hacimler yazılır; hata değildir).
+`[INFO] SIMPLIFIED`: diş/radyus/pah/delik sadeleştirildi; eşik, yüzey sayısı ve hacim değişimi yazılır. Hacim
+değişimi dış dişte (+%10-20, diş boşlukları dolar) beklenir; küçük özelliklerde <%1 olmalı. Akışın o ayrıntıya
+duyarlı olduğu düşünülüyorsa (ör. sızdırmazlık boşluğu) `--simplify off` ile tekrar koşup kıyaslayın.
 
-## ERROR_DIGEST (5 satir)
+## ERROR_DIGEST (5 satır)
 ```
 STAGE     : PREFLIGHT | CAD | MESH | SOLVER | REPORT | LOCK
-CASE      : vaka adi
-REASON    : KOD: aciklama
-LAST_LINES: en kritik 3 log satiri
-FIX_HINT  : onerilen cozum
+CASE      : vaka adı
+REASON    : KOD: açıklama
+LAST_LINES: en kritik 3 log satırı
+FIX_HINT  : önerilen çözüm
 ```
-| KOD | neden | cozum |
+| KOD | neden | çözüm |
 |-----|-------|-------|
-| UNIT_SANITY_CHECK | olcek sonrasi boy < 1 mm veya > 50 m | FIX_HINT'teki `--scale` degerini kullan |
-| NOT_WATERTIGHT / NOT_SOLID | kapali kati degil | CAD'de bosluklari kapat, kati olarak disa aktar |
-| PORT_NOT_FOUND | verilen yonde duzlemsel agiz yok | FIX_HINT'teki yon listesinden sec |
-| INLET_DIR_FAIL / LOCATION_FAIL | hacim ici nokta bulunamadi | cidarli parcaysa `--extract-fluid on`; yoksa STEP'in akiskan hacmi oldugunu kontrol et |
-| NO_OPENING / NO_CAVITY / EXTRACT_FAIL | `--extract-fluid on` agiz/bosluk bulamadi | agizlar duz ve delikli olmali; olmuyorsa ic hacmi CAD'de cikar |
-| MESH_LEAK | ag disari tasti | geometri sizdiriyor; CAD'i onar |
-| PATCH_MISSING | agiz agda kayboldu | `--quality fine` veya agzi buyut |
-| BAD_MESH | checkMesh basarisiz | geometriyi sadelestir |
-| DIVERGED | NaN / FPE / sureklilik patlamasi | hizi dusur, cikis kanalini uzat, fine dene |
-| TIMEOUT | sert sure siniri | `--timeout` artir veya `--quality fast` |
-| BUSY | baska analiz calisiyor | bekle, `--wait 600` ya da arayuzden durdur |
-| NO_OPENFOAM | Docker disinda calistirildi | `cfd.bat` kullan |
+| UNIT_SANITY_CHECK | ölçek sonrası boy < 1 mm veya > 50 m | FIX_HINT'teki `--scale` değerini kullan |
+| NOT_WATERTIGHT / NOT_SOLID | kapalı katı değil | CAD'de boşlukları kapat, katı olarak dışa aktar |
+| PORT_NOT_FOUND | verilen yönde düzlemsel ağız yok | FIX_HINT'teki yön listesinden sec |
+| INLET_DIR_FAIL / LOCATION_FAIL | hacim içi nokta bulunamadı | cidarlı parçaysa `--extract-fluid on`; yoksa STEP'in akışkan hacmi olduğunu kontrol et |
+| NO_OPENING / NO_CAVITY / EXTRACT_FAIL | `--extract-fluid on` ağız/boşluk bulamadı | ağızlar düz ve delikli olmalı; olmuyorsa iç hacmi CAD'de çıkar |
+| MESH_LEAK | ağ dışarı taştı | geometri sızdırıyor; CAD'i onar |
+| PATCH_MISSING | ağız ağda kayboldu | `--quality fine` veya ağzı büyüt |
+| BAD_MESH | checkMesh başarısız | geometriyi sadeleştir |
+| DIVERGED | NaN / FPE / süreklilik patlaması | hızı düşür, çıkış kanalini uzat, fine dene |
+| TIMEOUT | sert süre sınırı | `--timeout` artır veya `--quality fast` |
+| BUSY | başka analiz çalışıyor | bekle, `--wait 600` ya da arayüzden durdur |
+| NO_OPENFOAM | Docker dışında çalıştırıldı | `cfd.bat` kullan |
 
-## Yorum sablonu (AI cevabi)
-"<vaka>: dP_total = X Pa (Re = Y, Z hucre). Saglik: <uyari yok | uyarilar>. Karsilastirma: <en iyi tasarim>.
-Oneri: <tek cumle>."
+## Yorum şablonu (AI cevabı)
+"<vaka>: dP_total = X Pa (Re = Y, Z hücre). Sağlık: <uyarı yok | uyarılar>. Karşılaştırma: <en iyi tasarım>.
+Öneri: <tek cümle>."

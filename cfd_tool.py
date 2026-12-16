@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CFD_ENGINE ana CLI: run | opt | sweep | compare | export3d | clean
 
-Ornekler:
+Örnekler:
   python cfd_tool.py run geometries/test_pipe_internal.step --vel 2
   python cfd_tool.py run geometries/test_manifold_2outlet.step --vel 2 --inlet-dir -x --outlet-dir +y,-y
   python cfd_tool.py run geometries/test_body_external.step --vel 10 --flow external
@@ -21,47 +21,66 @@ import math
 import os
 import shutil
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from core import ROOT, RUNS_DIR, WORK_ROOT, CFDError, install_signal_handlers, kill_all_active  # noqa: E402
+from core import (ROOT, RUNS_DIR, STOP_EVENT, WORK_ROOT, CFDError, install_signal_handlers,  # noqa: E402
+                  kill_all_active)
 from core import cfd as C  # noqa: E402
 from core import report as R  # noqa: E402
 
 PENALTY = 1e12
+RAM_PER_CASE_GB = {"fast": 1.0, "medium": 2.5, "fine": 6.0}  # paralel vaka sayısı için kaba bellek payi
+
+_OUT_LOCK = threading.Lock()
+_TL = threading.local()
 
 
 def echo(msg: str = "") -> None:
-    print(msg, flush=True)
+    """Is parçacığı güvenli çıktı; paralel vakalarda her satırın başına vaka etiketi eklenir."""
+    pre = getattr(_TL, "prefix", "")
+    text = str(msg)
+    if pre:
+        text = "\n".join(f"{pre}{ln}" if ln.strip() else ln for ln in text.split("\n"))
+    with _OUT_LOCK:
+        print(text, flush=True)
 
 
 # =============================================================================
-# ortak arguman tanimlari
+# ortak argüman tanımları
 # =============================================================================
 def add_physics_args(p: argparse.ArgumentParser, quality_default: str) -> None:
-    p.add_argument("--vel", type=float, required=True, help="Giris / serbest akis hizi [m/s]")
+    p.add_argument("--vel", type=float, required=True, help="Giriş / serbest akış hızı [m/s]")
     p.add_argument("--flow", choices=["internal", "external"], default="internal",
-                   help="internal: STEP akiskan hacmidir | external: STEP kati cisimdir (ruzgar tuneli)")
-    p.add_argument("--flow-dir", default="+x", help="Dis akis yonu (+x,-x,+y,-y,+z,-z)")
+                   help="internal: STEP akışkan hacmidir | external: STEP katı cisimdir (rüzgâr tüneli)")
+    p.add_argument("--flow-dir", default="+x", help="Dış akış yönü (+x,-x,+y,-y,+z,-z)")
     p.add_argument("--fluid", choices=["air", "water"], default="air")
-    p.add_argument("--rho", type=float, help="Yogunluk [kg/m3] (akiskan varsayilanini ezer)")
+    p.add_argument("--rho", type=float, help="Yoğunluk [kg/m3] (akışkan varsayılanını ezer)")
     p.add_argument("--nu", type=float, help="Kinematik viskozite [m2/s]")
-    p.add_argument("--scale", type=float, default=0.001, help="Geometri -> metre carpani (mm: 0.001)")
-    p.add_argument("--force-scale", action="store_true", help="Birim sigortasini (1 mm - 50 m) atla")
+    p.add_argument("--scale", type=float, default=0.001, help="Geometri -> metre çarpanı (mm: 0.001)")
+    p.add_argument("--force-scale", action="store_true", help="Birim sigortasını (1 mm - 50 m) atla")
     p.add_argument("--quality", choices=list(C.QUALITY), default=quality_default)
     p.add_argument("--turb", choices=list(C.TURB_MODELS), default="kOmegaSST")
     p.add_argument("--iter", type=int, default=500, dest="iters")
     p.add_argument("--cores", default="auto")
     p.add_argument("--timeout", type=float, default=None,
-                   help="Cozucu sert siniri [sn] (varsayilan 300; fine: 900). CAD/Mesh orantili olceklenir")
-    p.add_argument("--inlet-dir", help="Giris yuzeyi yonu (orn. -x)")
-    p.add_argument("--outlet-dir", help="Cikis yonleri (orn. +x veya +y,-y)")
-    p.add_argument("--wait", type=float, default=0.0, help="Baska analiz calisiyorsa bu kadar sn bekle")
-    p.add_argument("--force", action="store_true", help="Onbellegi yok say, yeniden coz")
+                   help="Çözücü sert sınırı [sn] (varsayılan 300; fine: 900). CAD/Mesh orantılı ölçeklenir")
+    p.add_argument("--inlet-dir", help="Giriş yüzeyi yönü (örn. -x)")
+    p.add_argument("--outlet-dir", help="Çıkış yönleri (örn. +x veya +y,-y)")
+    p.add_argument("--wait", type=float, default=0.0, help="Başka analiz çalışıyorsa bu kadar sn bekle")
+    p.add_argument("--force", action="store_true", help="Önbelleği yok say, yeniden çöz")
     p.add_argument("--extract-fluid", choices=["auto", "on", "off"], default="auto",
-                   help="Cidarli (ici bos) parcadan ic akiskan hacmini cikar (auto: delikli uc yuzey varsa)")
+                   help="Cidarlı (içi boş) parçadan iç akışkan hacmini çıkar (auto: delikli uç yüzey varsa)")
+    p.add_argument("--simplify", choices=["off", "auto", "full"], default="auto",
+                   help="Geometri sadeleştirme (STEP): dış/vida yüzeyleri, küçük radyus ve pah; full: küçük delikler de")
+    p.add_argument("--simplify-size", type=float, default=None,
+                   help="Sadeleştirme eşiği [model birimi, genelde mm] (varsayılan: köşegenin auto %%1, full %%2'si)")
+    p.add_argument("--mesh-parallel", choices=["auto", "on", "off"], default="auto",
+                   help="snappyHexMesh'i MPI ile paralel çalıştır (auto: >60k hücre ve >1 çekirdek)")
 
 
 def make_cfg(a, source: str, name: str | None, mode: str, param_value: str = "", keep_mesh: bool = True) -> C.RunConfig:
@@ -69,7 +88,8 @@ def make_cfg(a, source: str, name: str | None, mode: str, param_value: str = "",
                        nu=a.nu, scale=a.scale, force_scale=a.force_scale, quality=a.quality, turb=a.turb,
                        iters=a.iters, cores=a.cores, timeout=resolve_timeout(a), inlet_dir=a.inlet_dir,
                        outlet_dir=a.outlet_dir, name=name, keep_mesh=keep_mesh, param_value=param_value,
-                       mode=mode, force=a.force, extract_fluid=a.extract_fluid)
+                       mode=mode, force=a.force, extract_fluid=a.extract_fluid, simplify=a.simplify,
+                       simplify_size=a.simplify_size, mesh_parallel=a.mesh_parallel)
 
 
 def resolve_timeout(a) -> float:
@@ -79,29 +99,32 @@ def resolve_timeout(a) -> float:
 
 
 # =============================================================================
-# seffaflik kutusu + preflight
+# şeffaflık kutusu + preflight
 # =============================================================================
 def transparency_box(cfg: C.RunConfig, meta: dict, plan: dict, name: str, h: str, cached: bool) -> str:
     rho, nu = cfg.resolved_rho(), cfg.resolved_nu()
     phys = C.physics_values(meta, cfg)
     if cfg.flow == "external":
-        geo = f"Aref {meta['aref_m2'] * 1e4:.4g} cm2 | Lref {meta['lref_m'] * 1e3:.4g} mm | akis {cfg.flow_dir}"
+        geo = f"Aref {meta['aref_m2'] * 1e4:.4g} cm2 | Lref {meta['lref_m'] * 1e3:.4g} mm | akış {cfg.flow_dir}"
     else:
         ports = ", ".join(meta["patches"][:-1] if meta["patches"][-1] == "wall" else meta["patches"])
         dirs = f"{meta.get('inlet_dir_used', '?')} -> {meta.get('outlet_dirs_used', '?')}"
         geo = f"Dh {meta['dh_m'] * 1e3:.4g} mm | {ports} ({dirs})"
         if meta.get("fluid_extracted"):
-            geo += " | cidarli parca -> akiskan hacmi cikarildi"
-    cores = C.resolve_cores(cfg.cores)
+            geo += " | cidarlı parça -> akışkan hacmi çıkarıldı"
+    if meta.get("simplified"):
+        geo += f" | sadeleştirildi ({cfg.simplify})"
+    cores = C.resolve_cores(cfg.cores, plan["estimate"])
+    par_mesh = "paralel" if C.use_parallel_mesh(cfg, plan, cores) else "seri"
     tc, tm, ts = (cfg.stage_timeout(s) for s in ("CAD", "MESH", "SOLVER"))
     lines = [
         f"+-- CFD_ENGINE | vaka: {name} | imza {h} " + "-" * 20,
-        f"| FIZIK  : {cfg.flow} | {cfg.fluid} rho={rho:g} nu={nu:g} | {cfg.turb} | U={cfg.vel:g} m/s | Re={phys['reynolds']:,.0f}",
-        f"| OLCEK  : --scale {cfg.scale:g} | en uzun kenar {meta['longest_edge_m']:.4g} m | {geo}",
-        f"| AG     : {cfg.quality} | arka plan {plan['n'][0]}x{plan['n'][1]}x{plan['n'][2]} | yuzey seviye "
-        f"({plan['lmin']} {plan['lmax']}) | katman {'var' if plan['layers'] else 'yok'} | ~{plan['estimate'] / 1000:.0f}k hucre tahmini",
-        f"| COZUCU : potentialFoam+simpleFoam {cfg.iters} iter | {cores} cekirdek | timeout CAD {tc:.0f} / Mesh {tm:.0f} / Solver {ts:.0f} sn",
-        f"| CIKTI  : runs/{name}/report.html | onbellek: {'VAR (cozucu atlanacak)' if cached else 'yok'}",
+        f"| FİZİK  : {cfg.flow} | {cfg.fluid} rho={rho:g} nu={nu:g} | {cfg.turb} | U={cfg.vel:g} m/s | Re={phys['reynolds']:,.0f}",
+        f"| ÖLÇEK  : --scale {cfg.scale:g} | en uzun kenar {meta['longest_edge_m']:.4g} m | {geo}",
+        f"| AĞ     : {cfg.quality} | arka plan {plan['n'][0]}x{plan['n'][1]}x{plan['n'][2]} | yüzey seviye "
+        f"({plan['lmin']} {plan['lmax']}) | katman {'var' if plan['layers'] else 'yok'} | ~{plan['estimate'] / 1000:.0f}k hücre tahmini | snappy {par_mesh}",
+        f"| ÇÖZÜCÜ : potentialFoam+simpleFoam {cfg.iters} iter | {cores} çekirdek | timeout CAD {tc:.0f} / Mesh {tm:.0f} / Solver {ts:.0f} sn",
+        f"| ÇIKTI  : runs/{name}/report.html | önbellek: {'VAR (çözücü atlanacak)' if cached else 'yok'}",
         "+" + "-" * 70,
     ]
     return "\n".join(lines)
@@ -109,8 +132,8 @@ def transparency_box(cfg: C.RunConfig, meta: dict, plan: dict, name: str, h: str
 
 def check_openfoam() -> None:
     if not C.openfoam_available():
-        raise CFDError("PREFLIGHT", "OpenFOAM ikilileri (simpleFoam, snappyHexMesh) bulunamadi.", code="NO_OPENFOAM",
-                       hint="Komutu Docker motoru icinde calistirin: cfd.bat ... veya docker compose exec cfd ...")
+        raise CFDError("PREFLIGHT", "OpenFOAM ikilileri (simpleFoam, snappyHexMesh) bulunamadı.", code="NO_OPENFOAM",
+                       hint="Komutu Docker motoru içinde çalıştırın: cfd.bat ... veya docker compose exec cfd ...")
 
 
 # =============================================================================
@@ -118,25 +141,25 @@ def check_openfoam() -> None:
 # =============================================================================
 def run_one(cfg: C.RunConfig, lock: C.RunLock | None, dry_run: bool = False, quiet_box: bool = False,
             preview_out: str | None = None) -> dict | None:
-    """Tek vakayi uctan uca calistirir. Basarida summary sozlugu, basarisizlikta None doner (asla cokmez)."""
+    """Tek vakayı uçtan uca çalıştırır. Başarıda summary sözlüğü, başarısızlıkta None döner (asla çökmez)."""
     name = C.safe_name(cfg.name or Path(cfg.source).stem)
     runs = C.runs_dir()
     dest = runs / name
     h = "-"
     try:
         if not Path(cfg.source).exists():
-            raise CFDError("PREFLIGHT", f"Girdi bulunamadi: {cfg.source}", code="NO_INPUT",
-                           hint="Yolu proje kokune gore verin (orn. geometries/parca.step).")
+            raise CFDError("PREFLIGHT", f"Girdi bulunamadı: {cfg.source}", code="NO_INPUT",
+                           hint="Yolu proje köküne göre verin (örn. geometries/parca.step).")
         h = C.run_hash(cfg)
         cached = None if (cfg.force or dry_run) else R.find_cached(h, runs)
         if cached:
             s = json.loads((runs / cached["case_name"] / "summary.json").read_text(encoding="utf-8"))
-            echo(f"[CACHE] {name}: ayni geometri+parametre (imza {h}) daha once cozuldu -> runs/{cached['case_name']}/")
+            echo(f"[CACHE] {name}: aynı geometri+parametre (imza {h}) daha önce çözüldü -> runs/{cached['case_name']}/")
             return s
         if not dry_run:
             check_openfoam()
         t0 = time.time()
-        if dry_run:  # kilitsiz, ayri calisma klasoru: calisan analizle cakismaz
+        if dry_run:  # kilitsiz, ayrı çalışma klasörü: çalışan analizle çakışmaz
             case, meta = C.prepare_case(cfg, echo, None, preview_file=preview_out, work_suffix="__dry")
         else:
             case, meta = C.prepare_case(cfg, echo, lock)
@@ -148,25 +171,25 @@ def run_one(cfg: C.RunConfig, lock: C.RunLock | None, dry_run: bool = False, qui
         for w in meta.get("warnings", []) + plan["warnings"]:
             echo(f"[WARN] {w}")
         if dry_run:
-            of = "var" if C.openfoam_available() else "YOK (Docker disinda)"
+            of = "var" if C.openfoam_available() else "YOK (Docker dışında)"
             shutil.rmtree(case, ignore_errors=True)
-            echo(f"PREFLIGHT OK  ({time.time() - t0:.1f} sn) | kapali kati: evet | birim: uygun | "
-                 f"locationInMesh: dogrulandi | yamalar: {', '.join(meta['patches'])} | OpenFOAM: {of}")
+            echo(f"PREFLIGHT OK  ({time.time() - t0:.1f} sn) | kapalı katı: evet | birim: uygun | "
+                 f"locationInMesh: doğrulandı | yamalar: {', '.join(meta['patches'])} | OpenFOAM: {of}")
             if preview_out:
-                echo(f"[OK] 3B onizleme verisi: {preview_out}")
+                echo(f"[OK] 3B önizleme verisi: {preview_out}")
             return {"preflight": True, "meta": meta}
         res = C.run_prepared(cfg, case, meta, echo)
-        echo("  [REPORT] metrikler, saglik denetimleri, grafikler")
+        echo("  [REPORT] metrikler, sağlık denetimleri, grafikler")
         m = R.collect_metrics(res, cfg)
         warnings = res.warnings + R.health_checks(m, cfg)
         plots = R.make_plots(m, cfg)
         slices, serr = R.slice_images(res.case_dir, meta, cfg, timeout=20)
         if serr:
-            echo(f"[WARN] Kesit resimleri atlandi: {serr}")
+            echo(f"[WARN] Kesit resimleri atlandı: {serr}")
         dest.mkdir(parents=True, exist_ok=True)
         verr = R.view3d_data(res.case_dir, meta, cfg, dest / "view3d.npz", timeout=90)
         if verr:
-            echo(f"[WARN] Etkilesimli 3B sonuc verisi atlandi: {verr}")
+            echo(f"[WARN] Etkileşimli 3B sonuç verisi atlandı: {verr}")
         s = R.build_summary(name, cfg, res, m, warnings, plots, slices, serr, h)
         C.finalize_case(res, dest, keep_mesh=cfg.keep_mesh)
         (dest / "error.json").unlink(missing_ok=True)
@@ -177,7 +200,7 @@ def run_one(cfg: C.RunConfig, lock: C.RunLock | None, dry_run: bool = False, qui
         return s
     except KeyboardInterrupt:
         kill_all_active()
-        err = CFDError("ABORT", "Kullanici tarafindan durduruldu.", code="INTERRUPTED", hint="Yeniden baslatabilirsiniz.")
+        err = CFDError("ABORT", "Kullanıcı tarafindan durduruldu.", code="INTERRUPTED", hint="Yeniden başlatabilirsiniz.")
         _record_failure(name, cfg, h, err, dest, dry_run)
         raise
     except CFDError as err:
@@ -206,21 +229,21 @@ def _record_failure(name, cfg, h, err: CFDError, dest: Path, dry_run: bool) -> N
                                                      "digest": digest}, indent=1), encoding="utf-8")
         R.append_result(R.failed_row(name, cfg, h, err), echo=echo)
     except Exception as e:  # noqa: BLE001
-        echo(f"[WARN] Hata kaydi yazilamadi: {e}")
+        echo(f"[WARN] Hata kaydı yazılamadı: {e}")
 
 
 def print_result(s: dict, dt: float) -> None:
     m = s["metrics"]
-    echo("+-- SONUC " + "-" * 61)
+    echo("+-- SONUÇ " + "-" * 61)
     if s["settings"]["flow"] == "external":
         echo(f"| Cd = {R.fmt(m.get('cd'), 4)} | Fd = {R.fmt(m.get('fd_n'), 4, 'N')} | Re = {m['reynolds']:,.0f}")
     else:
         echo(f"| dP_total = {R.fmt(m.get('delta_p_total_pa'), 4, 'Pa')} | dP_static = "
              f"{R.fmt(m.get('delta_p_static_pa'), 4, 'Pa')} | Q = {R.fmt(m.get('flow_lpm'), 4, 'L/dk')} | "
-             f"kutle hatasi %{R.fmt(m.get('mass_err_pct'), 2)}")
+             f"kütle hatası %{R.fmt(m.get('mass_err_pct'), 2)}")
         if len(m.get("outlets", [])) > 1:
-            echo("| Cikislar: " + ", ".join(f"{o['name']} %{o['share_pct']:.1f}" for o in m["outlets"]))
-    echo(f"| {m['mesh_cells']:,} hucre | {m['iterations']} iter ({'yakinsadi' if m['converged'] else 'iter siniri'}) "
+            echo("| Çıkışlar: " + ", ".join(f"{o['name']} %{o['share_pct']:.1f}" for o in m["outlets"]))
+    echo(f"| {m['mesh_cells']:,} hücre | {m['iterations']} iter ({'yakınsadı' if m['converged'] else 'iter sınırı'}) "
          f"| {dt:.0f} sn | runs/{s['case_name']}/report.html")
     for w in s["warnings"]:
         echo(f"| [UYARI] {w}")
@@ -240,7 +263,8 @@ def cmd_run(a) -> int:
     return 0 if s else 1
 
 
-def _parametric_case(a, base: str, tag: str, params: list[float], lock, quiet: bool) -> tuple[dict | None, str]:
+def _parametric_case(a, base: str, tag: str, params: list[float], lock, quiet: bool,
+                     cores: int | None = None) -> tuple[dict | None, str]:
     from core.cad import build_parametric
     pv = ",".join(f"{p:g}" for p in params)
     name = C.safe_name(f"{base}_{tag}")
@@ -252,7 +276,78 @@ def _parametric_case(a, base: str, tag: str, params: list[float], lock, quiet: b
         _record_failure(name, cfg, "-", err, C.runs_dir() / name, False)
         return None, name
     cfg = make_cfg(a, step, name, a.cmd, pv, keep_mesh=a.keep_mesh)
+    if cores:
+        cfg.cores = cores
     return run_one(cfg, lock, quiet_box=quiet), name
+
+
+def parallel_plan(a, n_jobs: int) -> tuple[int, int | None]:
+    """(eşzamanlı vaka sayısı, vaka başına çekirdek). --parallel auto: fast kalitede çekirdek başına bir vaka,
+    medium/fine'da iki çekirdeklik vakalar; boş bellekle de sınırlanır. 1 -> eski sıralı davranış."""
+    if n_jobs <= 1:
+        return 1, None
+    usable = C.usable_cores()
+    par = str(getattr(a, "parallel", "auto") or "auto").lower()
+    if par == "auto":
+        j = usable if a.quality == "fast" else max(1, usable // 2)
+        try:
+            import psutil
+            avail = psutil.virtual_memory().available / 1e9
+            j = min(j, max(1, int(avail / RAM_PER_CASE_GB.get(a.quality, 2.5))))
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        try:
+            j = max(1, int(par))
+        except ValueError:
+            j = 1
+    j = min(j, n_jobs)
+    if j <= 1:
+        return 1, None
+    if str(a.cores).lower() in ("auto", ""):
+        per = max(1, usable // j)
+    else:
+        per = max(1, int(a.cores))
+    return j, per
+
+
+def run_batch(a, base: str, jobs: list[tuple[str, list[float]]], lock, workers: int, per_case: int | None,
+              on_done=None) -> dict[str, tuple[dict | None, str]]:
+    """Parametrik vakaları esZamanli çalıştırır (is parçacığı + her vaka kendi alt süreçlerinde).
+
+    jobs: [(etiket, parametreler)]. on_done(etiket, sonuç, vaka_adi) ana is parçacığında, bitiş sırasıyla çağrılır.
+    """
+    out: dict[str, tuple[dict | None, str]] = {}
+
+    def work(i, tag, params):
+        _TL.prefix = f"[{tag}] "
+        try:
+            return _parametric_case(a, base, tag, params, lock, quiet=i > 0, cores=per_case)
+        finally:
+            _TL.prefix = ""
+
+    ex = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="cfdcase")
+    futs = {ex.submit(work, i, tag, params): tag for i, (tag, params) in enumerate(jobs)}
+    try:
+        for fu in as_completed(futs):
+            tag = futs[fu]
+            try:
+                res = fu.result()
+            except Exception as e:  # noqa: BLE001 - run_one zaten yakalar; yine de arac cokmez
+                echo(f"[WARN] {tag}: beklenmeyen hata {type(e).__name__}: {e}")
+                res = (None, C.safe_name(f"{base}_{tag}"))
+            out[tag] = res
+            if on_done:
+                on_done(tag, *res)
+    except KeyboardInterrupt:
+        STOP_EVENT.set()
+        for fu in futs:
+            fu.cancel()
+        kill_all_active()
+        ex.shutdown(wait=True, cancel_futures=True)
+        raise
+    ex.shutdown(wait=True)
+    return out
 
 
 def _objective_value(s: dict | None, flow: str) -> float:
@@ -275,7 +370,7 @@ def cmd_opt(a) -> int:
     hi = [float(x) for x in a.max.split(",")]
     n = len(lo)
     if n != len(hi) or not 1 <= n <= 4 or any(h <= l for l, h in zip(lo, hi)):
-        echo("[HATA] --min ve --max ayni sayida (1-4) olmali ve her min < max olmali.")
+        echo("[HATA] --min ve --max aynı sayida (1-4) olmalı ve her min < max olmalı.")
         return 2
     if a.step == "auto":
         steps = [max((h - l) * 0.01, 0.05) for l, h in zip(lo, hi)]
@@ -297,44 +392,74 @@ def cmd_opt(a) -> int:
     log: list[dict] = []
     state = {"calls": 0, "real": 0, "local": False, "best_hist": []}
 
+    def record(k: int, xq: tuple, s, name: str, shown: int | None = None) -> float:
+        val = _objective_value(s, a.flow)
+        cache[xq] = val
+        log.append({"eval": k, "params": list(xq), "value": val, "status": "OK" if val < PENALTY else "FAILED",
+                    "case": name, "phase": "local" if state["local"] else "explore"})
+        tag = f" (e{k:03d})" if shown else ""
+        echo(f"[OPT {shown or k}/{budget}]{tag} {key} = {'FAILED (1e12 ceza)' if val >= PENALTY else f'{val:.6g}'}")
+        return val
+
     with C.RunLock(wait_s=a.wait) as lock:
         def f(x) -> float:
             state["calls"] += 1
             if state["calls"] > 25 * budget:
-                raise _Stop("cagri siniri")
+                raise _Stop("çağrı sınırı")
             xq = quantize(x)
             if xq in cache:
                 return cache[xq]
             if state["real"] >= budget:
-                raise _Stop("butce doldu")
+                raise _Stop("bütçe doldu")
             state["real"] += 1
             k = state["real"]
-            echo(f"\n[OPT {k}/{budget}] {'yerel' if state['local'] else 'kesif'} | parametreler = {list(xq)}")
+            echo(f"\n[OPT {k}/{budget}] {'yerel' if state['local'] else 'keşif'} | parametreler = {list(xq)}")
             s, name = _parametric_case(a, base, f"e{k:03d}", list(xq), lock, quiet=k > 1)
-            val = _objective_value(s, a.flow)
-            cache[xq] = val
-            log.append({"eval": k, "params": list(xq), "value": val, "status": "OK" if val < PENALTY else "FAILED",
-                        "case": name, "phase": "local" if state["local"] else "explore"})
-            echo(f"[OPT {k}/{budget}] {key} = {'FAILED (1e12 ceza)' if val >= PENALTY else f'{val:.6g}'}")
+            val = record(k, xq, s, name)
             if state["local"] and val < PENALTY:
-                # plato yalnizca yerel asamada: baslangic en iyisi + son 4 gecerli yerel degerlendirme
+                # plato yalnızca yerel aşamada: başlangıç en iyisi + son 4 geçerli yerel değerlendirme
                 hist = state["best_hist"]
                 hist.append(min(hist[-1], val) if hist else val)
                 if len(hist) >= 5:
                     b_old, b_new = hist[-5], hist[-1]
                     if abs(b_old - b_new) / max(abs(b_old), 1e-12) < 0.005:
-                        raise _Stop("plato: son 4 gecerli degerlendirmede iyilesme < %0.5")
+                        raise _Stop("plato: son 4 geçerli değerlendirmede iyileşme < %0.5")
             return val
 
-        stop_reason = "yerel arama tamamlandi"
+        stop_reason = "yerel arama tamamlandı"
         try:
             if budget >= 6:
                 n_lhs = budget // 2
                 sample = qmc.LatinHypercube(d=n, seed=a.seed).random(n_lhs)
                 pts = qmc.scale(sample, lo, hi)
-                echo(f"[OPT] Asama 1: Latin Hypercube kesfi ({n_lhs} nokta)")
-                for p in pts:
-                    f(p)
+                workers, per = parallel_plan(a, n_lhs)
+                if workers > 1:
+                    echo(f"[OPT] Aşama 1: Latin Hypercube keşfi ({n_lhs} nokta, {workers} eşzamanlı vaka x "
+                         f"{per} çekirdek)")
+                    jobs, keys = [], {}
+                    for p in pts:
+                        xq = quantize(p)
+                        if xq in cache or xq in keys.values() or state["real"] >= budget:
+                            continue
+                        state["real"] += 1
+                        state["calls"] += 1
+                        k = state["real"]
+                        tag = f"e{k:03d}"
+                        keys[tag] = xq
+                        jobs.append((tag, list(xq)))
+                        echo(f"[OPT] kuyruk {tag}: keşif | parametreler = {list(xq)}")
+                    n_done = {"n": 0}
+
+                    def done_cb(tag, s, name):
+                        n_done["n"] += 1
+                        record(int(tag[1:]), keys[tag], s, name, shown=n_done["n"])
+
+                    run_batch(a, base, jobs, lock, workers, per, on_done=done_cb)
+                    log.sort(key=lambda e: e["eval"])
+                else:
+                    echo(f"[OPT] Aşama 1: Latin Hypercube keşfi ({n_lhs} nokta)")
+                    for p in pts:
+                        f(p)
             state["local"] = True
             valid = [e for e in log if e["status"] == "OK"]
             if valid:
@@ -343,7 +468,7 @@ def cmd_opt(a) -> int:
                 state["best_hist"] = [best0["value"]]
             else:
                 x0 = (np.array(lo) + np.array(hi)) / 2
-            echo(f"\n[OPT] Asama 2: yerel iyilestirme, baslangic {[float(v) for v in x0]}")
+            echo(f"\n[OPT] Aşama 2: yerel iyileştirme, başlangıç {[float(v) for v in x0]}")
             if n == 1:
                 w = (hi[0] - lo[0]) / max(2, budget // 2)
                 bl, bh = max(lo[0], x0[0] - w), min(hi[0], x0[0] + w)
@@ -355,14 +480,14 @@ def cmd_opt(a) -> int:
         except _Stop as e:
             stop_reason = str(e)
         except KeyboardInterrupt:
-            stop_reason = "kullanici durdurdu"
+            stop_reason = "kullanıcı durdurdu"
 
     valid = sorted((e for e in log if e["status"] == "OK"), key=lambda e: e["value"])
-    echo("\n+-- OPTIMIZASYON OZETI " + "-" * 48)
-    echo(f"| bitis: {stop_reason} | gercek degerlendirme: {state['real']} | onbellek cagrisi: "
+    echo("\n+-- OPTİMİZASYON ÖZETİ " + "-" * 48)
+    echo(f"| bitiş: {stop_reason} | gerçek değerlendirme: {state['real']} | önbellek çağrısı: "
          f"{state['calls'] - state['real']}")
     for e in log:
-        mark = " <== EN IYI" if valid and e is valid[0] else ""
+        mark = " <== EN İYİ" if valid and e is valid[0] else ""
         val = "FAILED" if e["status"] != "OK" else f"{e['value']:.6g}"
         echo(f"| {e['eval']:3d} {e['phase']:7s} {str(e['params']):30s} {key} = {val}{mark}")
     out = C.runs_dir() / f"{base}_report.html"
@@ -371,7 +496,7 @@ def cmd_opt(a) -> int:
         top = [C.runs_dir() / e["case"] for e in valid[:6] if (C.runs_dir() / e["case"] / "summary.json").exists()]
         if len(top) >= 2:
             R.compare_cases(top, C.runs_dir() / f"{base}_comparison.html")
-        echo(f"| EN IYI: {valid[0]['params']} -> {key} = {valid[0]['value']:.6g} | runs/{valid[0]['case']}/report.html")
+        echo(f"| EN İYİ: {valid[0]['params']} -> {key} = {valid[0]['value']:.6g} | runs/{valid[0]['case']}/report.html")
     echo(f"| Rapor: runs/{out.name}")
     echo("+" + "-" * 70)
     return 0 if valid else 1
@@ -383,26 +508,42 @@ def cmd_sweep(a) -> int:
         else [[float(v)] for v in raw.split(",") if v.strip()]
     base = C.safe_name(a.name or Path(a.script).stem + "_sweep")
     done = []
+    tags = [f"s{i:02d}_" + "_".join(f"{p:g}" for p in params) for i, params in enumerate(sets, 1)]
+    workers, per = parallel_plan(a, len(sets))
     with C.RunLock(wait_s=a.wait) as lock:
-        for i, params in enumerate(sets, 1):
-            tag = f"s{i:02d}_" + "_".join(f"{p:g}" for p in params)
-            echo(f"\n[SWEEP {i}/{len(sets)}] parametreler = {params}")
+        if workers > 1:
+            echo(f"[SWEEP] {len(sets)} set, {workers} eşzamanlı vaka x {per} çekirdek")
+            finished = {"n": 0}
+
+            def on_done(tag, s, name):
+                finished["n"] += 1
+                echo(f"[SWEEP {finished['n']}/{len(sets)}] {tag}: {'OK' if s else 'FAILED'}")
+
             try:
-                s, name = _parametric_case(a, base, tag, params, lock, quiet=i > 1)
+                res = run_batch(a, base, list(zip(tags, sets)), lock, workers, per, on_done=on_done)
             except KeyboardInterrupt:
-                echo("[SWEEP] kullanici durdurdu")
-                break
-            if s:
-                done.append(C.runs_dir() / name)
-    echo("\n+-- TARAMA OZETI " + "-" * 54)
+                echo("[SWEEP] kullanıcı durdurdu")
+                res = {}
+            done = [C.runs_dir() / res[t][1] for t in tags if t in res and res[t][0]]
+        else:
+            for i, (tag, params) in enumerate(zip(tags, sets), 1):
+                echo(f"\n[SWEEP {i}/{len(sets)}] parametreler = {params}")
+                try:
+                    s, name = _parametric_case(a, base, tag, params, lock, quiet=i > 1)
+                except KeyboardInterrupt:
+                    echo("[SWEEP] kullanıcı durdurdu")
+                    break
+                if s:
+                    done.append(C.runs_dir() / name)
+    echo("\n+-- TARAMA ÖZETİ " + "-" * 54)
     key = "cd" if a.flow == "external" else "delta_p_total_pa"
     for d in done:
         s = json.loads((d / "summary.json").read_text(encoding="utf-8"))
         echo(f"| {s['settings']['param_value']:>20s} -> {key} = {R.fmt(s['metrics'].get(key), 5)}")
     if len(done) >= 2:
         out = R.compare_cases(done, C.runs_dir() / f"{base}_comparison.html")
-        echo(f"| Kiyaslama: runs/{out.name}")
-    echo(f"| Basarili: {len(done)}/{len(sets)}")
+        echo(f"| Kıyaslama: runs/{out.name}")
+    echo(f"| Başarılı: {len(done)}/{len(sets)}")
     echo("+" + "-" * 70)
     return 0 if done else 1
 
@@ -418,14 +559,14 @@ def cmd_compare(a) -> int:
     except CFDError as err:
         echo(R.error_digest(err, ",".join(a.cases)))
         return 1
-    echo(f"[OK] Kiyaslama raporu: {out.relative_to(ROOT) if out.is_relative_to(ROOT) else out}")
+    echo(f"[OK] Kıyaslama raporu: {out.relative_to(ROOT) if out.is_relative_to(ROOT) else out}")
     return 0
 
 
 def cmd_clean(a) -> int:
     holder = C.RunLock().holder()
     removed = C.sweep_orphans(all_dirs=True) if holder is None else C.sweep_orphans()
-    echo(f"[CLEAN] /tmp calisma kalintilari: {len(removed)} klasor silindi"
+    echo(f"[CLEAN] /tmp çalışma kalıntıları: {len(removed)} klasör silindi"
          + (" (aktif analiz korundu)" if holder else ""))
     if a.temp_only:
         return 0
@@ -433,7 +574,7 @@ def cmd_clean(a) -> int:
     freed, purged, light = 0, 0, 0
     now = time.time()
     for d in sorted(p for p in runs.iterdir() if p.is_dir()):
-        if holder and d.name == holder.get("case"):
+        if d.name in C.active_cases(holder):
             continue
         if a.purge_failed and not (d / "report.html").exists():
             freed += _du(d)
@@ -441,7 +582,7 @@ def cmd_clean(a) -> int:
             purged += 1
             continue
         if a.purge_failed and (d / "error.json").exists():
-            # klasorde onceki basarili rapor var: yalnizca hata kalintilarini sil
+            # klasörde önceki başarılı rapor var: yalnızca hata kalıntılarını sil
             (d / "error.json").unlink()
             purged += 1
         age_days = (now - d.stat().st_mtime) / 86400
@@ -457,13 +598,13 @@ def cmd_clean(a) -> int:
             if (now - g.stat().st_mtime) / 86400 >= a.days:
                 freed += g.stat().st_size
                 g.unlink()
-    echo(f"[CLEAN] basarisiz vaka silindi: {purged} | {a.days}+ gunluk agir klasor temizlendi: {light} | "
-         f"kazanilan alan: {freed / 1e6:.1f} MB (report.html ve summary.json korundu)")
+    echo(f"[CLEAN] başarısız vaka silindi: {purged} | {a.days}+ günlük ağır klasör temizlendi: {light} | "
+         f"kazanılan alan: {freed / 1e6:.1f} MB (report.html ve summary.json korundu)")
     return 0
 
 
 def cmd_export3d(a) -> int:
-    """Etkilesimli 3B sahneyi tek dosya, cevrimdisi HTML olarak yazar (paylasim icin)."""
+    """Etkileşimli 3B sahneyi tek dosya, çevrimdışı HTML olarak yazar (paylaşım için)."""
     from core.view3d import export_html
     p = Path(a.target)
     if p.suffix == ".npz":
@@ -473,7 +614,7 @@ def cmd_export3d(a) -> int:
         npz = d / "view3d.npz"
     if not npz.exists():
         echo(R.error_digest(CFDError("EXPORT", f"3B veri yok: {npz}", code="NO_VIEW3D",
-                                     hint="Vakayi bu surumle yeniden cozun (--force) veya .npz yolu verin."), str(a.target)))
+                                     hint="Vakayı bu sürümle yeniden çözün (--force) veya .npz yolu verin."), str(a.target)))
         return 1
     import numpy as np
     with np.load(str(npz)) as d:
@@ -483,7 +624,7 @@ def cmd_export3d(a) -> int:
         out = Path(a.out) if a.out and len(fields) == 1 else npz.with_name(f"{npz.stem}_{fld}.html")
         export_html(npz, out, field="U" if fld == "geo" else fld)
         shown = out.resolve().relative_to(ROOT) if out.resolve().is_relative_to(ROOT) else out
-        echo(f"[OK] 3B HTML (cevrimdisi): {shown}")
+        echo(f"[OK] 3B HTML (çevrimdışı): {shown}")
     return 0
 
 
@@ -495,44 +636,46 @@ def _du(p: Path) -> int:
 
 # =============================================================================
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="cfd_tool", description="CFD_ENGINE - yerel sanal ruzgar tuneli ve akis test masasi")
+    ap = argparse.ArgumentParser(prog="cfd_tool", description="CFD_ENGINE - yerel sanal rüzgâr tüneli ve akış test masası")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("run", help="Tekli analiz")
-    p.add_argument("source", help=".step/.stl dosyasi veya inlet/outlet/wall STL klasoru")
+    p.add_argument("source", help=".step/.stl dosyası veya inlet/outlet/wall STL klasörü")
     add_physics_args(p, "medium")
-    p.add_argument("--name", help="Vaka adi (varsayilan: dosya adi)")
-    p.add_argument("--dry-run", action="store_true", help="Yalnizca on ucus dogrulamasi (PREFLIGHT)")
-    p.add_argument("--preview-out", help="On ucus + 3B onizleme verisini (.npz) bu dosyaya yaz (--dry-run icerir)")
+    p.add_argument("--name", help="Vaka adı (varsayılan: dosya adı)")
+    p.add_argument("--dry-run", action="store_true", help="Yalnızca ön uçuş doğrulaması (PREFLIGHT)")
+    p.add_argument("--preview-out", help="Ön uçuş + 3B önizleme verisini (.npz) bu dosyaya yaz (--dry-run içerir)")
 
-    for nm, hlp in (("opt", "Gurultu korumali hibrit optimizasyon"), ("sweep", "Parametre taramasi")):
+    for nm, hlp in (("opt", "Gürültü korumalı hibrit optimizasyon"), ("sweep", "Parametre taraması")):
         p = sub.add_parser(nm, help=hlp)
-        p.add_argument("--script", required=True, help="build_geometry(*params) -> str iceren betik")
+        p.add_argument("--script", required=True, help="build_geometry(*params) -> str içeren betik")
         if nm == "opt":
-            p.add_argument("--min", required=True, help="Alt sinir(lar): a1 veya a1,a2")
-            p.add_argument("--max", required=True, help="Ust sinir(lar): u1 veya u1,u2")
-            p.add_argument("--step", default="auto", help="Kuantizasyon adimi (auto: aralik %%1, en az 0.05)")
-            p.add_argument("--evals", type=int, default=12, help="Gercek CFD degerlendirme butcesi")
+            p.add_argument("--min", required=True, help="Alt sınır(lar): a1 veya a1,a2")
+            p.add_argument("--max", required=True, help="Üst sınır(lar): u1 veya u1,u2")
+            p.add_argument("--step", default="auto", help="Kuantizasyon adımı (auto: aralık %%1, en az 0.05)")
+            p.add_argument("--evals", type=int, default=12, help="Gerçek CFD değerlendirme bütçesi")
             p.add_argument("--seed", type=int, default=0)
         else:
-            p.add_argument("--values", required=True, help='"v1,v2,v3" (tek parametre) veya "10,5;20,10" (coklu)')
+            p.add_argument("--values", required=True, help='"v1,v2,v3" (tek parametre) veya "10,5;20,10" (çoklu)')
         add_physics_args(p, "fast")
-        p.add_argument("--name", help="Seri adi")
-        p.add_argument("--keep-mesh", action="store_true", help="Ag ve zaman klasorlerini sakla")
+        p.add_argument("--parallel", default="auto",
+                       help="Eşzamanlı vaka sayısı (auto: çekirdek ve belleğe göre; 1: sıralı)")
+        p.add_argument("--name", help="Seri adı")
+        p.add_argument("--keep-mesh", action="store_true", help="Ağ ve zaman klasörlerini sakla")
 
-    p = sub.add_parser("compare", help="Tasarim kiyaslama")
-    p.add_argument("cases", nargs="+", help="runs/ altindaki vaka adlari veya klasorleri")
-    p.add_argument("--out", help="Cikti HTML (varsayilan runs/comparison_report.html)")
+    p = sub.add_parser("compare", help="Tasarım kıyaslama")
+    p.add_argument("cases", nargs="+", help="runs/ altındaki vaka adları veya klasörleri")
+    p.add_argument("--out", help="Çıktı HTML (varsayılan runs/comparison_report.html)")
 
-    p = sub.add_parser("export3d", help="Etkilesimli 3B sahneyi cevrimdisi HTML'e aktar")
-    p.add_argument("target", help="runs/ altindaki vaka adi/klasoru veya .npz (sonuc ya da onizleme)")
-    p.add_argument("--field", choices=["U", "p", "all"], default="all", help="Renk alani")
-    p.add_argument("--out", help="Cikti HTML (tek alan icin)")
+    p = sub.add_parser("export3d", help="Etkileşimli 3B sahneyi çevrimdışı HTML'e aktar")
+    p.add_argument("target", help="runs/ altındaki vaka adı/klasörü veya .npz (sonuç ya da önizleme)")
+    p.add_argument("--field", choices=["U", "p", "all"], default="all", help="Renk alanı")
+    p.add_argument("--out", help="Çıktı HTML (tek alan için)")
 
-    p = sub.add_parser("clean", help="Disk ve onbellek temizligi")
-    p.add_argument("--days", type=float, default=7, help="Bu gunden eski vakalarin agir klasorlerini sil")
-    p.add_argument("--temp-only", action="store_true", help="Yalnizca /tmp kalintilari")
-    p.add_argument("--purge-failed", action="store_true", help="Basarisiz vaka klasorlerini tamamen sil")
+    p = sub.add_parser("clean", help="Disk ve önbellek temizliği")
+    p.add_argument("--days", type=float, default=7, help="Bu günden eski vakaların ağır klasörlerini sil")
+    p.add_argument("--temp-only", action="store_true", help="Yalnızca /tmp kalıntıları")
+    p.add_argument("--purge-failed", action="store_true", help="Başarısız vaka klasörlerini tamamen sil")
     return ap
 
 
@@ -540,7 +683,7 @@ DIR_OPTS = ("--inlet-dir", "--outlet-dir", "--flow-dir", "--min", "--max", "--va
 
 
 def normalize_argv(argv: list[str]) -> list[str]:
-    """'--inlet-dir -x' veya '--min -5,2' gibi eksiyle baslayan degerleri '--opt=-x' bicimine cevirir."""
+    """'--inlet-dir -x' veya '--min -5,2' gibi eksiyle başlayan değerleri '--opt=-x' biçimine çevirir."""
     out, i = [], 0
     while i < len(argv):
         tok = argv[i]
@@ -561,7 +704,7 @@ def main(argv=None) -> int:
     C.ensure_openfoam_env()
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     if R.merge_pending() > 0:
-        echo("[INFO] results_pending.csv kayitlari results.csv ile birlestirildi.")
+        echo("[INFO] results_pending.csv kayıtları results.csv ile birleştirildi.")
     if args.cmd != "clean":
         C.sweep_orphans()
     try:
@@ -572,7 +715,7 @@ def main(argv=None) -> int:
         return 1
     except KeyboardInterrupt:
         kill_all_active()
-        echo("[ABORT] Durduruldu; alt surecler temizlendi.")
+        echo("[ABORT] Durduruldu; alt süreçler temizlendi.")
         return 130
 
 

@@ -1,24 +1,24 @@
 # 01 — CAD BUILDER (build123d parametrik geometri)
 
-Amac: `cfd_tool.py opt/sweep` icin `build_geometry(*params) -> str` fonksiyonlu kisa betik yazmak.
-Betik `geometries/<ad>.py` olarak kaydedilir. Fonksiyon STEP yazar ve **dosya yolunu (str)** dondurur.
+Amaç: `cfd_tool.py opt/sweep` için `build_geometry(*params) -> str` fonksiyonlu kısa betik yazmak.
+Betik `geometries/<ad>.py` olarak kaydedilir. Fonksiyon STEP yazar ve **dosya yolunu (str)** döndürür.
 
 ## Zorunlu kurallar
-1. Birim **mm**. Arac `--scale 0.001` ile metreye cevirir.
-2. Ic akista model **akiskan hacmidir** (borunun ici dolu kati). Et kalinligi CIZME.
-3. Dis akista model **kati cisimdir**. Tunel CIZME (blockMesh uretir).
-4. Giris/cikis agizlari **duzlemsel** ve bir eksene dik olmali; en uc noktada bulunmali.
-5. Tek kapali kati (Solid). Birden fazla parca varsa `+` ile birlestir.
-6. Cikti yolu: `os.environ.get("CFD_GEOM_OUT", "geometries/_gen")` altinda, parametreleri iceren ad.
-7. Gecersiz parametrede `raise ValueError("...")` (optimizer bunu FAILED + ceza olarak atlar).
-8. Cikis kanalini cikis capinin en az 3 kati uzun tut (geri akis uyarisini onler).
+1. Birim **mm**. Araç `--scale 0.001` ile metreye çevirir.
+2. İç akışta model **akışkan hacmidir** (borunun içi dolu katı). Et kalınlığı ÇİZME.
+3. Dış akışta model **katı cisimdir**. Tünel ÇİZME (blockMesh üretir).
+4. Giriş/çıkış ağızları **düzlemsel** ve bir eksene dik olmalı; en uç noktada bulunmalı.
+5. Tek kapalı katı (Solid). Birden fazla parça varsa `+` ile birleştir.
+6. Çıktı yolu: `os.environ.get("CFD_GEOM_OUT", "geometries/_gen")` altında, parametreleri içeren ad.
+7. Geçersiz parametrede `raise ValueError("...")` (optimizer bunu FAILED + ceza olarak atlar).
+8. Çıkış kanalini çıkış çapının en az 3 katı uzun tut (geri akış uyarısını önler).
 
-## Beyaz liste (yalnizca bunlari kullan)
+## Beyaz liste (yalnızca bunları kullan)
 `BuildPart, BuildSketch, BuildLine, Box, Cylinder, Sphere, Cone, Torus, Circle, Rectangle, RectangleRounded,
 Line, Polyline, TangentArc, ThreePointArc, Spline, Plane, Pos, Rot, Axis, Locations, extrude, revolve, sweep,
 loft, fillet, chamfer, Mode, export_step`
 
-## Sablon A — tek parametre (difuzor acisi)
+## Şablon A — tek parametre (difüzör açısı)
 ```python
 import math, os
 from build123d import Cone, Cylinder, Pos, Rot, export_step
@@ -26,7 +26,7 @@ from build123d import Cone, Cylinder, Pos, Rot, export_step
 def build_geometry(half_angle_deg: float) -> str:
     d_in, d_out, l_in, l_out = 20.0, 40.0, 40.0, 120.0
     if not 2 <= half_angle_deg <= 30:
-        raise ValueError("aci 2-30 derece olmali")
+        raise ValueError("açı 2-30 derece olmalı")
     l_cone = (d_out - d_in) / 2 / math.tan(math.radians(half_angle_deg))
     inlet = Pos(l_in / 2, 0, 0) * Rot(0, 90, 0) * Cylinder(d_in / 2, l_in)
     cone = Pos(l_in + l_cone / 2, 0, 0) * Rot(0, 90, 0) * Cone(d_in / 2, d_out / 2, l_cone)
@@ -37,20 +37,20 @@ def build_geometry(half_angle_deg: float) -> str:
     export_step(part, out)
     return out
 ```
-Calistir: `cfd.bat opt --script geometries/diffuser.py --min 3 --max 25 --vel 5 --evals 10`
+Çalıştır: `cfd.bat opt --script geometries/diffuser.py --min 3 --max 25 --vel 5 --evals 10`
 
-## Sablon B — iki parametre (90 derece dirsek)
-Hazir dosya: `geometries/parametric_elbow.py` -> `build_geometry(bend_radius, diameter)`.
-Giris -x, cikis +y: `--inlet-dir -x --outlet-dir +y`.
+## Şablon B — iki parametre (90 derece dirsek)
+Hazır dosya: `geometries/parametric_elbow.py` -> `build_geometry(bend_radius, diameter)`.
+Giriş -x, çıkış +y: `--inlet-dir -x --outlet-dir +y`.
 
-## Sablon C — coklu cikis (T-manifold, iki parametre)
+## Şablon C — çoklu çıkış (T-manifold, iki parametre)
 ```python
 import os
 from build123d import Cylinder, Pos, Rot, export_step
 
 def build_geometry(d_main: float, d_branch: float) -> str:
     if not 0.5 * d_main <= d_branch <= 1.5 * d_main:
-        raise ValueError("kol capi ana capin 0.5-1.5 kati olmali")
+        raise ValueError("kol çapı ana çapın 0.5-1.5 katı olmalı")
     main = Pos(50, 0, 0) * Rot(0, 90, 0) * Cylinder(d_main / 2, 100)
     cross = Pos(100, 0, 0) * Rot(90, 0, 0) * Cylinder(d_branch / 2, 140)
     part = main + cross
@@ -59,9 +59,9 @@ def build_geometry(d_main: float, d_branch: float) -> str:
     export_step(part, out)
     return out
 ```
-Calistir: `cfd.bat sweep --script geometries/tee.py --values "16,16;16,20;16,24" --vel 2 --inlet-dir -x --outlet-dir +y,-y`
-Ayni duzlemdeki kopuk agizlar otomatik `outlet_1`, `outlet_2`... olur.
+Çalıştır: `cfd.bat sweep --script geometries/tee.py --values "16,16;16,20;16,24" --vel 2 --inlet-dir -x --outlet-dir +y,-y`
+Aynı düzlemdeki kopuk ağızlar otomatik `outlet_1`, `outlet_2`... olur.
 
 ## Kontrol
-Betigi yazdiktan sonra: `python geometries/<ad>.py` (varsa `__main__`) veya tek noktali `sweep` + `--dry-run` yerine
+Betiği yazdiktan sonra: `python geometries/<ad>.py` (varsa `__main__`) veya tek noktalı `sweep` + `--dry-run` yerine
 `cfd.bat run geometries/_gen/<dosya>.step --vel 2 --dry-run` -> `PREFLIGHT OK` beklenir.

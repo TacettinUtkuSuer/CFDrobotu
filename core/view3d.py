@@ -1,9 +1,9 @@
-"""Etkilesimli 3B gorunumler (plotly): geometri onizleme ve sonuc sahnesi.
+"""Etkileşimli 3B görünümler (plotly): geometri önizleme ve sonuç sahnesi.
 
-Veri kaynaklari (diskteki .npz, agir isleme yok):
-  * onizleme: core.cad -> `run --preview-out X.npz`   (v, f, lab, names, meta, [ghost_v, ghost_f])
-  * sonuc   : core.report -> runs/<vaka>/view3d.npz  (wall_*, s0/s1/s2_*, stream_*)
-Plotly JS, Streamlit icinde gomuludur; HTML disa aktarimi JS'i dosyaya katar -> tamamen cevrimdisi calisir.
+Veri kaynaklari (diskteki .npz, ağır işleme yok):
+  * önizleme: core.cad -> `run --preview-out X.npz`   (v, f, lab, names, meta, [ghost_v, ghost_f])
+  * sonuç   : core.report -> runs/<vaka>/view3d.npz  (wall_*, s0/s1/s2_*, stream_*)
+Plotly JS, Streamlit içinde gömülüdür; HTML dışa aktarımı JS'i dosyaya katar -> tamamen çevrimdışı çalışır.
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def _go():
     return go
 
 
-# koyu muhendislik temasi (arayuz ui/theme.css ile ayni palet)
+# koyu mühendislik teması (arayüz ui/theme.css ile aynı palet)
 DARK = {"bg": "#0e0f11", "panel": "#141518", "grid": "#25282d", "axis": "#383c44", "text": "#d4d5d2", "muted": "#9a9da5"}
 FONT = "Inter, Segoe UI, system-ui, sans-serif"
 
@@ -47,7 +47,7 @@ def _layout(fig, title: str):
                       scene=dict(aspectmode="data", xaxis=_axis("x [mm]"), yaxis=_axis("y [mm]"), zaxis=_axis("z [mm]"),
                                  bgcolor="rgba(0,0,0,0)", camera=dict(eye=dict(x=1.4, y=-1.6, z=1.0))),
                       uirevision="keep")
-    for tr in fig.data:  # renk cubuklarini temaya uydur
+    for tr in fig.data:  # renk çubuklarını temaya uydur
         cb = getattr(tr, "colorbar", None) if tr.type == "mesh3d" else None
         if cb is not None and getattr(tr, "showscale", False):
             tr.update(colorbar=dict(thickness=12, outlinewidth=0, tickfont=dict(color=DARK["muted"], size=10),
@@ -61,7 +61,7 @@ def _mesh(go, v, f, **kw):
 
 
 def _arrow(go, origin, direction, length, color, name, text=None):
-    """Ok = cizgi + koni; etiketli."""
+    """Ok = çizgi + koni; etiketli."""
     o = np.asarray(origin, float)
     d = np.asarray(direction, float)
     d = d / (np.linalg.norm(d) or 1.0)
@@ -78,7 +78,7 @@ def _arrow(go, origin, direction, length, color, name, text=None):
 
 
 # =============================================================================
-# onizleme
+# önizleme
 # =============================================================================
 def load_preview(path: str | Path) -> dict:
     d = np.load(str(path), allow_pickle=False)
@@ -109,7 +109,7 @@ def preview_figure(data: dict, show_ghost: bool = True):
         traces.append(_mesh(go, v, sel, color=color, opacity=op, name=nm, showlegend=True, hoverinfo="name"))
     if show_ghost and "ghost_v" in data:
         traces.append(_mesh(go, data["ghost_v"], data["ghost_f"], color="#c9a227", opacity=0.12,
-                            name="orijinal parça (cidar)", showlegend=True, hoverinfo="name"))
+                            name="orijinal parça", showlegend=True, hoverinfo="name"))
     size = float(np.linalg.norm(np.ptp(v, axis=0)))
     if meta.get("flow") == "external":
         d = np.array(meta.get("flow_dir", [1, 0, 0]), float)
@@ -156,11 +156,16 @@ def preview_facts(meta: dict) -> dict:
     x = meta.get("fluid_extracted")
     if x:
         facts["Akışkan hacmi"] = f"çıkarıldı ({x['openings']} ağız)"
+    sm = meta.get("simplified")
+    if sm:
+        parts = [f"{sm[k]} {lbl}" for k, lbl in (("threads", "diş"), ("fillets", "radyus"), ("chamfers", "pah"),
+                                                  ("holes", "delik")) if sm.get(k)]
+        facts["Sadeleştirme"] = f"{', '.join(parts)} · {sm['volume_change_pct']:+.1f}% hacim"
     return facts
 
 
 # =============================================================================
-# sonuc sahnesi
+# sonuç sahnesi
 # =============================================================================
 def load_result(path: str | Path) -> dict:
     d = np.load(str(path), allow_pickle=False)
@@ -244,14 +249,14 @@ def result_figure(data: dict, field: str = "U", layers: list[str] | None = None,
             fmt = "|U|=%{intensity:.4g} m/s" if field == "U" else "p=%{intensity:.4g} Pa"
             tr = _mesh(go, data[f"{k}_v"], data[f"{k}_f"], opacity=1.0, name=LAYER_LABELS[k],
                        showlegend=True, hovertemplate=fmt, **scalar_kw(data[key]))
-            tr.update(lighting=dict(ambient=1.0, diffuse=0.0, specular=0.0, fresnel=0.0))  # kesit: golgesiz, gercek renk
+            tr.update(lighting=dict(ambient=1.0, diffuse=0.0, specular=0.0, fresnel=0.0))  # kesit: gölgesiz, gerçek renk
             traces.append(tr)
     fig = go.Figure(traces)
     return _layout(fig, f"Sonuç · {label}")
 
 
 def figure_html(fig, title: str) -> str:
-    """Tek dosya, cevrimdisi (plotly.js gomulu) HTML."""
+    """Tek dosya, çevrimdışı (plotly.js gömülü) HTML."""
     style = (f"<style>html,body{{margin:0;background:{DARK['bg']};color:{DARK['text']};font-family:{FONT}}}"
              "body{padding:12px}</style>")
     return fig.to_html(include_plotlyjs=True, full_html=True, config={"displaylogo": False},
@@ -260,7 +265,7 @@ def figure_html(fig, title: str) -> str:
 
 
 def export_html(npz: Path, out: Path, field: str = "U") -> Path:
-    """Sonuc (view3d.npz) veya onizleme (.npz) dosyasini bagimsiz HTML'e cevirir."""
+    """Sonuç (view3d.npz) veya önizleme (.npz) dosyasını bağımsız HTML'e çevirir."""
     with np.load(str(npz), allow_pickle=False) as d:
         is_preview = "lab" in d.files
     if is_preview:

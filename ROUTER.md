@@ -1,28 +1,32 @@
-# ROUTER — CFD_ENGINE AI yonlendirici (once bunu oku, sonra YALNIZCA ilgili rehberi ac)
+# ROUTER — CFD_ENGINE AI yönlendirici (önce bunu oku, sonra YALNIZCA ilgili rehberi aç)
 
-Kural: OpenFOAM sozlugu YAZMA. Yalnizca (a) kisa build123d betigi, (b) tek satir CLI komutu uret.
-Komutlar proje kokunden calisir. Windows: `cfd.bat <komut>` | Docker ici: `python cfd_tool.py <komut>`.
+Kural: OpenFOAM sözlüğü YAZMA. Yalnızca (a) kısa build123d betiği, (b) tek satır CLI komutu üret.
+Komutlar proje kökünden çalışır. Windows: `cfd.bat <komut>` | Docker içi: `python cfd_tool.py <komut>`.
 
-| Kullanici istegi                                   | Ac                        | Uret                          |
+| Kullanıcı isteği                                   | Aç                        | Üret                          |
 |----------------------------------------------------|---------------------------|-------------------------------|
-| "Parca/boru/dirsek/manifold ciz", parametrik model | docs/01_CAD_BUILDER.md    | geometries/<ad>.py            |
-| "Analiz et", "basinc kaybi", "Cd", "tara", "optimize" | docs/02_CFD_RUNNER.md  | tek satir cfd komutu          |
-| "Sonuc ne diyor", uyari/hata yorumu, ERROR_DIGEST  | docs/03_REPORT_READER.md  | kisa muhendislik yorumu       |
+| "Parça/boru/dirsek/manifold çiz", parametrik model | docs/01_CAD_BUILDER.md    | geometries/<ad>.py            |
+| "Analiz et", "basınç kaybı", "Cd", "tara", "optimize" | docs/02_CFD_RUNNER.md  | tek satır cfd komutu          |
+| "Sonuç ne diyor", uyarı/hata yorumu, ERROR_DIGEST  | docs/03_REPORT_READER.md  | kısa mühendislik yorumu       |
 
-Hizli karar:
-1. Dosya .step ve icinden akis geciyorsa  -> `--flow internal` (varsayilan). Cisim etrafindan akis -> `--flow external`.
-   Cidarli (ici bos) gercek parca da olur: ic hacim otomatik cikarilir (`--extract-fluid auto`, kapatmak: `off`).
-2. Birim mm ise hicbir sey ekleme (`--scale 0.001` varsayilan). Metre: `--scale 1`. Inc: `--scale 0.0254`.
-3. Giris/cikis otomatik bulunamazsa: `--inlet-dir -x --outlet-dir +x` (coklu: `+y,-y`).
-4. Once `--dry-run` ile 2 sn on kontrol; `PREFLIGHT OK` gorunce asil komutu calistir.
-   Kullanici geometriyi gormek isterse: arayuzde "3B Onizleme" ya da `--preview-out x.npz` + `export3d x.npz`.
-5. Hedef metrik: ic akis `delta_p_total_pa` (kucuk iyi), dis akis `cd` (kucuk iyi).
+Hızlı karar:
+1. Dosya .step ve içinden akış geçiyorsa  -> `--flow internal` (varsayılan). Cisim etrafından akış -> `--flow external`.
+   Cidarlı (içi boş) gerçek parça da olur: iç hacim otomatik çıkarılır (`--extract-fluid auto`, kapatmak: `off`).
+2. Birim mm ise hiçbir şey ekleme (`--scale 0.001` varsayılan). Metre: `--scale 1`. İnç: `--scale 0.0254`.
+3. Giriş/çıkış otomatik bulunamazsa: `--inlet-dir -x --outlet-dir +x` (çoklu: `+y,-y`).
+4. Önce `--dry-run` ile 2 sn ön kontrol; `PREFLIGHT OK` görünce asıl komutu çalıştır.
+   Kullanıcı geometriyi görmek isterse: arayüzde "3B Önizleme" ya da `--preview-out x.npz` + `export3d x.npz`.
+5. Hedef metrik: iç akış `delta_p_total_pa` (küçük iyi), dış akış `cd` (küçük iyi).
+6. Dişli/vidalı, radyuslu, pahlı gerçek CAD: sadeleştirme varsayılan açıktır (`--simplify auto`); küçük delikleri de
+   kapatmak için `--simplify full`, hiç dokunmamak için `--simplify off`.
+7. Optimizasyon/tarama paralel çalışır (`--parallel auto`); büyük ağda snappyHexMesh de paraleldir (`--mesh-parallel auto`).
 
-Ornek (ic akis):   cfd.bat run geometries/test_pipe_internal.step --vel 2
-Ornek (manifold):  cfd.bat run geometries/test_manifold_2outlet.step --vel 2 --inlet-dir -x --outlet-dir +y,-y
-Ornek (dis akis):  cfd.bat run geometries/test_body_external.step --vel 10 --flow external
-Ornek (optimize):  cfd.bat opt --script geometries/parametric_elbow.py --min 15,16 --max 60,24 --vel 2 --inlet-dir -x --outlet-dir +y
+Örnek (iç akış):   cfd.bat run geometries/test_pipe_internal.step --vel 2
+Örnek (manifold):  cfd.bat run geometries/test_manifold_2outlet.step --vel 2 --inlet-dir -x --outlet-dir +y,-y
+Örnek (dişli):     cfd.bat run geometries/test_pipe_threaded.step --vel 2
+Örnek (dış akış):  cfd.bat run geometries/test_body_external.step --vel 10 --flow external
+Örnek (optimize):  cfd.bat opt --script geometries/parametric_elbow.py --min 15,16 --max 60,24 --vel 2 --inlet-dir -x --outlet-dir +y
 
-Sonuclar: runs/<vaka>/report.html (tek dosya), runs/<vaka>/summary.json, results.csv (tum gecmis).
-3B etkilesimli sonuc: arayuz "3B Sonuc" sekmesi veya `cfd.bat export3d <vaka>` -> runs/<vaka>/view3d_U.html.
-Hata olursa terminalde 5 satirlik ERROR_DIGEST cikar: FIX_HINT satirini uygula, tekrar dene.
+Sonuçlar: runs/<vaka>/report.html (tek dosya), runs/<vaka>/summary.json, results.csv (tüm geçmiş).
+3B etkileşimli sonuç: arayüz "3B Sonuç" sekmesi veya `cfd.bat export3d <vaka>` -> runs/<vaka>/view3d_U.html.
+Hata olursa terminalde 5 satırlık ERROR_DIGEST çıkar: FIX_HINT satırını uygula, tekrar dene.

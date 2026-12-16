@@ -9,4 +9,8 @@ services:
       - "8501:8501"
     volumes:
       - .:/workspace      # canli kod: motor sabit, kod yerel klasorde
+    environment:          # Turkce karakterli cikti (konsol/log) her zaman UTF-8
+      PYTHONIOENCODING: "utf-8"
+      PYTHONUTF8: "1"
+      LANG: "C.UTF-8"
     restart: unless-stopped

@@ -1,9 +1,9 @@
-"""CFD_ENGINE masaustu arayuzu (ince Streamlit sarmalayici, koyu muhendislik temasi).
+"""CFD_ENGINE masaüstü arayüzü (ince Streamlit sarmalayici, koyu mühendislik teması).
 
-Icinde CFD fizigi yoktur: tum isler `cfd_tool.py` alt sureci ile yapilir. Cikti diskteki run.log'a yazilir,
-ekranda yalnizca son 80 satiri tutan halka tampon (deque(maxlen=80)) gosterilir -> uzun analizlerde sekme donmaz.
-Tema: .streamlit/config.toml (renk + gomulu yazi tipleri) ve ui/theme.css; HTML parcalari ui/components.py.
-Baslatma:  streamlit run app.py   (Docker icinde otomatik; Windows'ta baslat.bat)
+İçinde CFD fiziği yoktur: tüm işler `cfd_tool.py` alt süreci ile yapılır. Çıktı diskteki run.log'a yazılır,
+ekranda yalnızca son 80 satırı tutan halka tampon (deque(maxlen=80)) gösterilir -> uzun analizlerde sekme dönmez.
+Tema: .streamlit/config.toml (renk + gömülü yazı tipleri) ve ui/theme.css; HTML parçaları ui/components.py.
+Başlatma:  streamlit run app.py   (Docker içinde otomatik; Windows'ta baslat.bat)
 """
 from __future__ import annotations
 
@@ -34,6 +34,8 @@ FLUID_LBL = {"air": "Hava", "water": "Su"}
 QUAL_LBL = {"fast": "Hızlı", "medium": "Orta", "fine": "İnce"}
 TURB_LBL = {"kOmegaSST": "k-ω SST", "kEpsilon": "k-ε", "laminar": "Laminer"}
 XF_LBL = {"auto": "Otomatik", "on": "Zorla", "off": "Kapalı"}
+SIMP_LBL = {"off": "Kapalı", "auto": "Otomatik", "full": "Tam"}
+MPAR_LBL = {"auto": "Otomatik", "on": "Açık", "off": "Kapalı"}
 
 st.set_page_config(page_title="CFD_ENGINE", page_icon="🌀", layout="wide", initial_sidebar_state="expanded")
 st.markdown(ui.css(), unsafe_allow_html=True)
@@ -44,7 +46,7 @@ def html(s: str) -> None:
 
 
 # =============================================================================
-# is (job) yonetimi
+# iş (job) yönetimi
 # =============================================================================
 def load_job() -> dict | None:
     try:
@@ -82,7 +84,7 @@ def start_job(args: list[str], label: str) -> None:
 
 
 def stop_job() -> str:
-    """Alt surec grubunu durdurur; cfd_tool SIGTERM'de mpirun/snappy dahil cocuklarini temizler."""
+    """Alt süreç grubunu durdurur; cfd_tool SIGTERM'de mpirun/snappy dahil çocuklarını temizler."""
     import psutil
     job = load_job()
     msg = "Çalışan analiz yok."
@@ -102,7 +104,7 @@ def stop_job() -> str:
             except ProcessLookupError:
                 pass
         msg = "Analiz durduruldu."
-    # Yedek: /tmp/cfd_work icinde calisan sahipsiz OpenFOAM sureclerini temizle
+    # Yedek: /tmp/cfd_work içinde çalışan sahipsiz OpenFOAM süreçlerini temizle
     killed = 0
     for p in psutil.process_iter(["pid", "cwd", "name"]):
         try:
@@ -119,7 +121,7 @@ def stop_job() -> str:
 
 
 def tail_lines(path: Path, n: int = 80) -> list[str]:
-    """Dosyanin yalnizca sonundan okur; halka tampon (deque) ile son n satir."""
+    """Dosyanın yalnızca sonundan okur; halka tampon (deque) ile son n satır."""
     if not path.exists():
         return []
     with open(path, "rb") as fh:
@@ -157,7 +159,7 @@ def _last_case_from_log(lines: list[str]) -> str | None:
 
 
 # =============================================================================
-# canli panel
+# canlı panel
 # =============================================================================
 @st.fragment(run_every=1.0)
 def live_panel() -> None:
@@ -205,7 +207,7 @@ def live_panel() -> None:
 
 
 # =============================================================================
-# sonuc paneli (KPI + uyari + 3B + rapor)
+# sonuç paneli (KPI + uyarı + 3B + rapor)
 # =============================================================================
 def show_report(case: str, height: int = 1000) -> None:
     p = RUNS_DIR / case / "report.html"
@@ -255,7 +257,7 @@ def case_dashboard(case: str, key: str) -> None:
 
 
 # =============================================================================
-# yardimci listeler
+# yardımcı listeler
 # =============================================================================
 def list_geometries() -> list[str]:
     GEOM_DIR.mkdir(exist_ok=True)
@@ -310,6 +312,12 @@ def physics_form(prefix: str, quality_default: str) -> list[str]:
             outd = st.text_input("Çıkış yön(ler)i", "", key=f"{prefix}_out", placeholder="otomatik · örn. +y,-y")
             xf = _seg("Akışkan hacmi (cidarlı parça)", XF_LBL, f"{prefix}_xf", "auto",
                       "Otomatik: delikli düz uçlu (içi boş) parçada iç hacmi çıkarır · Zorla · Kapalı: STEP zaten akışkan hacmi")
+        simp = _seg("Sadeleştirme", SIMP_LBL, f"{prefix}_simp", "auto",
+                    "Otomatik: diş/vida yüzeyleri, küçük radyus ve pahlar · Tam: küçük delikler de kapanır · "
+                    "Kapalı: geometri olduğu gibi (yalnızca STEP)")
+        ssize = st.number_input("Sadeleştirme eşiği [mm] (0: otomatik)", 0.0, 1000.0, 0.0, 0.1,
+                                key=f"{prefix}_ssize", disabled=simp == "off",
+                                help="Bu boyuttan küçük radyus/pah (Tam modda delik çapı) kaldırılır")
     with c3.container(border=True, key=f"card_{prefix}_4", height="stretch"):
         html(ui.card_head("Ağ ve çözücü", "Kalite, iterasyon ve kaynaklar", "cpu"))
         qual = _seg("Ağ kalitesi", QUAL_LBL, f"{prefix}_q", quality_default,
@@ -321,6 +329,8 @@ def physics_form(prefix: str, quality_default: str) -> list[str]:
             timeout = b.number_input("Timeout [sn] (0: otomatik)", 0, 36000, 0, 60, key=f"{prefix}_to")
             rho = a.number_input("ρ [kg/m³] (0: varsayılan)", 0.0, 20000.0, 0.0, key=f"{prefix}_rho")
             nu = b.number_input("ν [m²/s] (0: varsayılan)", 0.0, 1.0, 0.0, format="%.3e", key=f"{prefix}_nu")
+            mpar = _seg("Paralel ağ (snappyHexMesh)", MPAR_LBL, f"{prefix}_mpar", "auto",
+                        "Otomatik: >60k hücre ve >1 çekirdekte MPI ile paralel ağ")
             force = st.toggle("Önbelleği yok say (--force)", key=f"{prefix}_force")
             fscale = st.toggle("Birim sigortasını atla (--force-scale)", key=f"{prefix}_fs")
     args = ["--vel", f"{vel:g}", "--flow", flow, "--fluid", fluid, "--quality", qual, "--turb", turb,
@@ -334,6 +344,12 @@ def physics_form(prefix: str, quality_default: str) -> list[str]:
             args.append(f"--outlet-dir={outd.strip()}")
         if xf != "auto":
             args += ["--extract-fluid", xf]
+    if simp != "auto":
+        args += ["--simplify", simp]
+    if ssize and simp != "off":
+        args += ["--simplify-size", f"{ssize:g}"]
+    if mpar != "auto":
+        args += ["--mesh-parallel", mpar]
     args += ["--cores", cores or "auto"]
     if timeout:
         args += ["--timeout", str(int(timeout))]
@@ -349,7 +365,7 @@ def physics_form(prefix: str, quality_default: str) -> list[str]:
 
 
 # =============================================================================
-# kenar cubugu ve ust bar
+# kenar çubuğu ve üst bar
 # =============================================================================
 def status_now() -> tuple[str, str]:
     job = load_job()
@@ -443,7 +459,7 @@ def tab_run() -> None:
 
 
 def run_preview(src: str, args: list[str]) -> None:
-    """Kilitsiz on ucus + 3B onizleme verisi (calisan analizi etkilemez)."""
+    """Kilitsiz ön uçuş + 3B önizleme verisi (çalışan analizi etkilemez)."""
     UI_DIR.mkdir(parents=True, exist_ok=True)
     npz = UI_DIR / "preview.npz"
     npz.unlink(missing_ok=True)
@@ -477,7 +493,7 @@ def render_preview(pv: dict) -> None:
             html(ui.note(w, "info"))
         for w in meta.get("warnings", []):
             html(ui.note(w, "warn"))
-        ghost = "ghost_v" in data and st.toggle("Orijinal parçayı (cidar) yarı saydam göster", True, key="pv_ghost")
+        ghost = "ghost_v" in data and st.toggle("Orijinal parçayı yarı saydam göster", True, key="pv_ghost")
         st.plotly_chart(V.preview_figure(data, show_ghost=ghost), config={"displaylogo": False}, key="pv_chart")
         rows = V.preview_table(meta)
         if rows:
@@ -488,14 +504,14 @@ def render_preview(pv: dict) -> None:
 
 
 # =============================================================================
-# 2. 3B sonuc
+# 2. 3B sonuç
 # =============================================================================
 def list_view3d_cases() -> list[str]:
     return [c for c in list_cases() if (RUNS_DIR / c / "view3d.npz").exists()]
 
 
 def result_viewer(case: str, key: str) -> None:
-    """Etkilesimli 3B sonuc: alan, katmanlar, saydamlik, cevrimdisi HTML indirme."""
+    """Etkileşimli 3B sonuç: alan, katmanlar, saydamlık, çevrimdışı HTML indirme."""
     from core import view3d as V
     npz = RUNS_DIR / case / "view3d.npz"
     if not npz.exists():
@@ -570,11 +586,13 @@ def tab_opt() -> None:
             extra = [f"--values={vals}"]
     args = physics_form("opt", "fast")
     with st.container(border=True, key="card_10"):
-        c = st.columns([2.2, 1.4, 1.2], vertical_alignment="bottom")
+        c = st.columns([2.0, 1.1, 1.4, 1.2], vertical_alignment="bottom")
         name = c[0].text_input("Seri adı", "", key="opt_name", placeholder="boş: betik adı")
-        keep = c[1].toggle("Ağ ve zaman klasörlerini sakla", help="--keep-mesh")
-        if c[2].button("Başlat", icon=":material/rocket_launch:", type="primary", use_container_width=True):
-            cmd = [mode, "--script", script, *extra, *args]
+        par = c[1].text_input("Eşzamanlı vaka", "auto", key="opt_par",
+                              help="auto: çekirdek ve belleğe göre · 1: sıralı. Keşif (LHS) ve tarama vakaları aynı anda çözülür")
+        keep = c[2].toggle("Ağ ve zaman klasörlerini sakla", help="--keep-mesh")
+        if c[3].button("Başlat", icon=":material/rocket_launch:", type="primary", use_container_width=True):
+            cmd = [mode, "--script", script, *extra, *args, "--parallel", (par or "auto").strip()]
             if name.strip():
                 cmd += ["--name", name.strip()]
             if keep:
@@ -583,7 +601,7 @@ def tab_opt() -> None:
 
 
 # =============================================================================
-# 4. kiyaslama
+# 4. kıyaslama
 # =============================================================================
 def tab_compare() -> None:
     html(ui.page_head("Tasarım kıyaslama", "İki veya daha fazla vakayı yan yana: metrikler ve kesit görselleri"))
@@ -605,7 +623,7 @@ def tab_compare() -> None:
 
 
 # =============================================================================
-# 5. arsiv
+# 5. arşiv
 # =============================================================================
 def tab_history() -> None:
     html(ui.page_head("Arşiv", "results.csv: tüm koşumların kalıcı kaydı"))

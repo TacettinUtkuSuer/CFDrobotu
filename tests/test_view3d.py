@@ -1,4 +1,4 @@
-"""3B onizleme / sonuc / akiskan hacmi cikarma testleri (plotly ve build123d varsa; Docker imajinda vardir)."""
+"""3B önizleme / sonuç / akışkan hacmi çıkarma testleri (plotly ve build123d varsa; Docker imajinda vardir)."""
 import importlib.util
 import json
 import sys
@@ -56,8 +56,8 @@ class TestView3d(unittest.TestCase):
         self.assertEqual(V.available_layers(data), ["wall", "s2", "stream"])
         fig = V.result_figure(data, field="p", layers=["wall", "s2", "stream"], clip_pct=0)
         meshes = [t for t in fig.data if t.type == "mesh3d"]
-        self.assertEqual(meshes[0].cmin, -meshes[0].cmax)  # basinc olcegi sifir merkezli
-        self.assertEqual(sum(1 for t in fig.data if getattr(t, "showscale", False)), 1)  # tek renk cubugu
+        self.assertEqual(meshes[0].cmin, -meshes[0].cmax)  # basınç olcegi sıfır merkezli
+        self.assertEqual(sum(1 for t in fig.data if getattr(t, "showscale", False)), 1)  # tek renk çubuğu
         fig = V.result_figure(data, field="U")
         self.assertTrue(any(t.type == "scatter3d" for t in fig.data))
 

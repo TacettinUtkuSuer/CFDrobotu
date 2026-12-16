@@ -1,5 +1,5 @@
-"""CFD calistirma motoru: PID kilidi, /tmp hizli kosum, ag butcesi, checkMesh denetimi,
-potentialFoam + simpleFoam iraksama bekcisi, sert zaman asimlari, MPI yedegi, disk temizligi, SHA256 onbellek.
+"""CFD çalıştırma motoru: PID kilidi, /tmp hızlı koşum, ağ bütçesi, checkMesh denetimi,
+potentialFoam + simpleFoam ıraksama bekçisi, sert zaman aşımları, MPI yedeği, disk temizliği, SHA256 önbellek.
 """
 from __future__ import annotations
 
@@ -16,22 +16,25 @@ from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from core import (ACTIVE_PROCS, LOCK_FILE, RUNS_DIR, TEMPLATE_DIR, WORK_ROOT, CFDError,
+from core import (ACTIVE_PROCS, check_stop, LOCK_FILE, RUNS_DIR, TEMPLATE_DIR, WORK_ROOT, CFDError,
                   kill_process_group)
 
 # ----------------------------------------------------------------------------- sabitler
 QUALITY = {
-    #           arka plan  yuzey   katman  Dh basina  dis akis: en kucuk  toplam hucre
-    #           butcesi    seviye          hucre      boyut basina hucre  ust siniri
-    "fast":   {"bg": 15000, "lv": (1, 2), "layers": False, "n_dh": 10, "n_ext": 12, "cap": 90_000},
-    "medium": {"bg": 35000, "lv": (2, 3), "layers": False, "n_dh": 16, "n_ext": 20, "cap": 220_000},
-    "fine":   {"bg": 75000, "lv": (3, 4), "layers": True, "n_dh": 24, "n_ext": 30, "cap": 450_000},
+    #           arka plan  yüzey   katman  Dh başına  dış akış: en küçük  toplam hücre
+    #           bütçesi    seviye          hücre      boyut başına hücre  üst sınırı
+    "fast":   {"bg": 15000, "lv": (1, 2), "layers": False, "n_dh": 10, "n_ext": 12, "çap": 90_000},
+    "medium": {"bg": 35000, "lv": (2, 3), "layers": False, "n_dh": 16, "n_ext": 20, "çap": 220_000},
+    "fine":   {"bg": 75000, "lv": (3, 4), "layers": True, "n_dh": 24, "n_ext": 30, "çap": 450_000},
 }
 FLUIDS = {"air": {"rho": 1.2, "nu": 1.5e-5}, "water": {"rho": 998.0, "nu": 1.0e-6}}
 TURB_MODELS = ("kOmegaSST", "kEpsilon", "laminar")
 BASE_TIMEOUT = {"CAD": 30.0, "MESH": 180.0, "SOLVER": 300.0}
 SKEW_MAX, NONORTH_MAX = 8.0, 85.0
 STALL_SECONDS = 120.0
+CELLS_PER_CORE = 20_000      # otomatik çekirdek: bu kadar hücreye 1 MPI süreci (altı verimsiz)
+MAX_AUTO_CORES = 32          # otomatik üst sınır (CFD_MAX_CORES ortam değişkeniyle ezilir)
+PAR_MESH_MIN_CELLS = 60_000  # --mesh-parallel auto: bu tahminin altında seri snappy daha hızlı
 ORPHAN_AGE_S = 3600.0
 FACE_KEYS = ("XMIN", "XMAX", "YMIN", "YMAX", "ZMIN", "ZMAX")
 
@@ -60,6 +63,9 @@ class RunConfig:
     mode: str = "run"
     force: bool = False
     extract_fluid: str = "auto"
+    simplify: str = "auto"
+    simplify_size: float | None = None
+    mesh_parallel: str = "auto"
 
     def resolved_rho(self) -> float:
         return float(self.rho if self.rho is not None else FLUIDS[self.fluid]["rho"])
@@ -68,25 +74,42 @@ class RunConfig:
         return float(self.nu if self.nu is not None else FLUIDS[self.fluid]["nu"])
 
     def stage_timeout(self, stage: str) -> float:
-        """--timeout cozucu suresidir; CAD ve Mesh ayni oranda olceklenir (CAD en az 30 sn)."""
+        """--timeout çözücü süresidir; CAD ve Mesh aynı oranda ölçeklenir (CAD en az 30 sn)."""
         f = max(self.timeout, 1.0) / BASE_TIMEOUT["SOLVER"]
         t = BASE_TIMEOUT[stage] * f
-        return max(t, 30.0) if stage == "CAD" else t
+        if stage == "CAD":
+            # sadeleştirme kendi 40 sn bütçesini kullanır (OCC işlemleri ayrıca sert sınırlı)
+            return max(t, 30.0) + (60.0 if self.simplify != "off" else 0.0)
+        return t
 
 
-# ----------------------------------------------------------------------------- yardimcilar
-def default_cores() -> int:
+# ----------------------------------------------------------------------------- yardımcılar
+def usable_cores() -> int:
+    """Fiziksel çekirdek - 1 (arayüz/işletim sistemi için bir çekirdek boş kalır), üst sınır MAX_AUTO_CORES."""
     try:
         import psutil
         phys = psutil.cpu_count(logical=False) or os.cpu_count() or 1
     except Exception:  # noqa: BLE001
         phys = os.cpu_count() or 1
-    return min(4, max(1, phys - 1))
+    cap = MAX_AUTO_CORES
+    try:
+        cap = max(1, int(os.environ.get("CFD_MAX_CORES", cap)))
+    except ValueError:
+        pass
+    return max(1, min(cap, phys - 1))
 
 
-def resolve_cores(c) -> int:
+def default_cores(estimate: int | None = None) -> int:
+    """Otomatik çekirdek: ağ tahminine göre (~20k hücre/çekirdek), kullanılabilir çekirdekle sınırlı."""
+    n = usable_cores()
+    if estimate:
+        n = min(n, max(1, int(estimate) // CELLS_PER_CORE))
+    return n
+
+
+def resolve_cores(c, estimate: int | None = None) -> int:
     if c in (None, "auto", ""):
-        return default_cores()
+        return default_cores(estimate)
     return max(1, int(c))
 
 
@@ -99,8 +122,8 @@ OF_BASHRC = Path("/usr/lib/openfoam/openfoam2406/etc/bashrc")
 
 
 def ensure_openfoam_env() -> bool:
-    """OpenFOAM ortami yuklu degilse (orn. `docker compose exec`) bashrc'yi argumansiz yukleyip
-    ortam degiskenlerini bu surece aktarir. Basarida True."""
+    """OpenFOAM ortamı yüklü değilse (örn. `docker compose exec`) bashrc'yi argümansız yükleyip
+    ortam değişkenlerini bu sürece aktarır. Başarıda True."""
     if openfoam_available() and os.environ.get("WM_PROJECT_DIR"):
         return True
     if not OF_BASHRC.exists():
@@ -125,7 +148,7 @@ def openfoam_available() -> bool:
 
 
 def _normalized_geometry_bytes(path: Path) -> bytes:
-    """Onbellek imzasi icin geometri baytlari. STEP basligindaki zaman damgasi atilir."""
+    """Önbellek imzası için geometri baytları. STEP başlığındaki zaman damgası atılır."""
     h = hashlib.sha256()
     files = sorted(p for p in path.iterdir() if p.is_file()) if path.is_dir() else [path]
     for p in files:
@@ -141,8 +164,10 @@ def run_hash(cfg: RunConfig) -> str:
     for k in ("source", "name", "keep_mesh", "param_value", "mode", "force", "cores", "timeout"):
         p.pop(k, None)
     p["rho"], p["nu"] = cfg.resolved_rho(), cfg.resolved_nu()
-    if p.get("extract_fluid") == "auto":
-        p.pop("extract_fluid")  # varsayilan: eski onbellek imzalari gecerli kalir
+    p.pop("mesh_parallel", None)  # yürütme ayrıntısı (çekirdek sayısı gibi)
+    for k, default in (("extract_fluid", "auto"), ("simplify", "auto"), ("simplify_size", None)):
+        if p.get(k) == default:
+            p.pop(k)  # varsayılan: eski önbellek imzaları geçerli kalır
     h = hashlib.sha256(_normalized_geometry_bytes(Path(cfg.source)))
     h.update(json.dumps(p, sort_keys=True).encode())
     return h.hexdigest()[:16]
@@ -152,8 +177,8 @@ def render(text: str, values: dict) -> str:
     def rep(m):
         key = m.group(1)
         if key not in values:
-            raise CFDError("SETUP", f"Sablon yer tutucusu doldurulmadi: {{{{{key}}}}}", code="TEMPLATE",
-                           hint="setup_tool.py ile master_template/ klasorunu yeniden kurun.")
+            raise CFDError("SETUP", f"Şablon yer tutucusu doldurulmadi: {{{{{key}}}}}", code="TEMPLATE",
+                           hint="setup_tool.py ile master_template/ klasörünü yeniden kurun.")
         return str(values[key])
     return re.sub(r"\{\{([A-Z0-9_]+)\}\}", rep, text)
 
@@ -162,12 +187,17 @@ def vec(v) -> str:
     return "(" + " ".join(f"{x:.9g}" for x in v) + ")"
 
 
-# ----------------------------------------------------------------------------- kilit + supurucu
+# ----------------------------------------------------------------------------- kilit + süpürücü
 class RunLock:
-    """/tmp/cfd_active.lock: ayni anda tek agir MPI analizi. PID + baslangic zamani ile dogrulanir."""
+    """/tmp/cfd_active.lock: aynı anda tek ağır analiz süreci. PID + başlangıç zamani ile doğrulanır.
+
+    Paralel optimizasyonda aynı sürecin birden çok vakası olur: hepsi "cases" listesinde tutulur ve
+    sweep_orphans / clean bunların hiçbirine dokunmaz.
+    """
 
     def __init__(self, wait_s: float = 0.0, path: Path = LOCK_FILE):
         self.wait_s, self.path, self.owned = wait_s, Path(path), False
+        self._mx = threading.Lock()
 
     @staticmethod
     def _alive(info: dict) -> bool:
@@ -195,8 +225,8 @@ class RunLock:
             if h is None or int(h["pid"]) == os.getpid():
                 break
             if time.time() >= deadline:
-                raise CFDError("LOCK", f"Baska bir analiz calisiyor (PID {h['pid']}, vaka '{h.get('case', '?')}').",
-                               code="BUSY", hint="Bitmesini bekleyin, arayuzden durdurun veya --wait <sn> verin.")
+                raise CFDError("LOCK", f"Başka bir analiz çalışıyor (PID {h['pid']}, vaka '{h.get('case', '?')}').",
+                               code="BUSY", hint="Bitmesini bekleyin, arayüzden durdurun veya --wait <sn> verin.")
             time.sleep(2.0)
         me = psutil.Process(os.getpid())
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -207,11 +237,17 @@ class RunLock:
         return self
 
     def set_case(self, case: str) -> None:
-        if self.owned:
+        if not self.owned:
+            return
+        with self._mx:
             try:
                 info = json.loads(self.path.read_text())
                 info["case"] = case
-                self.path.write_text(json.dumps(info))
+                cases = [c for c in info.get("cases", []) if c != case][-63:]
+                info["cases"] = cases + [case]
+                tmp = self.path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(info))
+                os.replace(tmp, self.path)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -226,16 +262,23 @@ class RunLock:
         return False
 
 
+def active_cases(holder: dict | None) -> set[str]:
+    """Kilit sahibinin korunan vaka adları (tekli: "case", paralel: "cases")."""
+    if not holder:
+        return set()
+    return {c for c in [holder.get("case", ""), *holder.get("cases", [])] if c}
+
+
 def sweep_orphans(max_age_s: float = ORPHAN_AGE_S, all_dirs: bool = False) -> list[str]:
-    """/tmp/cfd_work altindaki sahipsiz (1 saatten eski) yarim kosum klasorlerini siler."""
+    """/tmp/cfd_work altındaki sahipsiz (1 saatten eski) yarım koşum klasörlerini siler."""
     removed = []
     if not WORK_ROOT.exists():
         return removed
     active = RunLock().holder()
-    active_case = (active or {}).get("case", "")
+    protected = active_cases(active)
     now = time.time()
     for d in WORK_ROOT.iterdir():
-        if not d.is_dir() or (active and d.name == active_case):
+        if not d.is_dir() or d.name in protected:
             continue
         try:
             age = now - d.stat().st_mtime
@@ -247,9 +290,9 @@ def sweep_orphans(max_age_s: float = ORPHAN_AGE_S, all_dirs: bool = False) -> li
     return removed
 
 
-# ----------------------------------------------------------------------------- surec calistirici
+# ----------------------------------------------------------------------------- süreç çalıştırıcı
 class StageRunner:
-    """OpenFOAM komutlarini log'a yazarak, sert zaman asimi + takilma + iraksama bekcisiyle calistirir."""
+    """OpenFOAM komutlarini log'a yazarak, sert zaman aşımı + takılma + ıraksama bekçisiyle çalıştırır."""
 
     def __init__(self, case: Path, echo=print):
         self.case = case
@@ -259,6 +302,7 @@ class StageRunner:
 
     def run(self, cmd: list[str], log_name: str, stage: str, timeout: float,
             watchdog=None, progress=None, ok_codes=(0,), raise_on_fail=True) -> tuple[int, list[str]]:
+        check_stop()
         log_path = self.case / f"log.{log_name}"
         tail: deque[str] = deque(maxlen=60)
         abort = {"reason": None}
@@ -293,9 +337,9 @@ class StageRunner:
             if abort["reason"]:
                 reason = abort["reason"]
             elif time.time() - t0 > timeout:
-                reason = f"sert zaman asimi ({timeout:.0f} sn) asildi"
+                reason = f"sert zaman aşımı ({timeout:.0f} sn) aşıldı"
             elif time.time() - last_line_t[0] > max(STALL_SECONDS, timeout * 0.5):
-                reason = f"{STALL_SECONDS:.0f}+ sn cikti yok (asili kalma)"
+                reason = f"{STALL_SECONDS:.0f}+ sn çıktı yok (asılı kalma)"
             if reason:
                 kill_process_group(proc)
                 break
@@ -310,7 +354,7 @@ class StageRunner:
         if reason:
             if raise_on_fail:
                 raise CFDError(stage, f"{prog}: {reason}",
-                               code="DIVERGED" if "iraksama" in reason or "NaN" in reason else "TIMEOUT",
+                               code="DIVERGED" if "ıraksama" in reason or "NaN" in reason else "TIMEOUT",
                                last_lines=_key_lines(lines), hint=_hint_for(stage, reason))
             return -1, lines
         rc = proc.returncode
@@ -321,7 +365,7 @@ class StageRunner:
 
 
 def _key_lines(lines: list[str]) -> list[str]:
-    """En kritik 3 satir: FOAM FATAL / error / exception icerenler, yoksa son 3 satir."""
+    """En kritik 3 satır: FOAM FATAL / error / exception içerenler, yoksa son 3 satır."""
     keys = [ln.strip() for ln in lines if re.search(r"FATAL|[Ee]rror|[Ee]xception|nan|Failed|cannot|Cannot", ln)]
     picked = keys[-3:] if keys else [ln.strip() for ln in lines[-3:]]
     return [p[:160] for p in picked]
@@ -329,20 +373,20 @@ def _key_lines(lines: list[str]) -> list[str]:
 
 def _hint_for(stage: str, text: str) -> str:
     t = text.lower()
-    if "zaman asimi" in t or "asili" in t:
-        return "Daha kaba kalite (--quality fast), daha az --iter veya daha buyuk --timeout deneyin."
-    if "iraksama" in t or "nan" in t or "floating point" in t:
-        return "Ag kalitesi dusuk olabilir: --quality fine deneyin, cikis kanalini uzatin veya hizi dusurun."
+    if "zaman aşımı" in t or "asılı" in t:
+        return "Daha kaba kalite (--quality fast), daha az --iter veya daha büyük --timeout deneyin."
+    if "ıraksama" in t or "nan" in t or "floating point" in t:
+        return "Ağ kalitesi düşük olabilir: --quality fine deneyin, çıkış kanalini uzatin veya hızı düşürün."
     if stage == "MESH":
-        return "CAD'de cok ince bosluk/kucuk yuzey olabilir; --quality degistirin veya geometriyi sadelestirin."
+        return "CAD'de çok ince boşluk/küçük yüzey olabilir; --quality değiştirin veya geometriyi sadeleştirin."
     if "mpi" in t or "mpirun" in t:
         return "MPI sorunu: --cores 1 ile tekrar deneyin."
-    return "Log dosyalarini (runs/<vaka>/logs) inceleyin."
+    return "Log dosyalarını (runs/<vaka>/logs) inceleyin."
 
 
-# ----------------------------------------------------------------------------- ag butcesi
+# ----------------------------------------------------------------------------- ağ bütçesi
 def plan_mesh(meta: dict, cfg: RunConfig) -> dict:
-    """Arka plan hucre boyutunu hacim butcesinden, yuzey seviyesini Dh / cisim boyutundan turetir."""
+    """Arka plan hücre boyutunu hacim bütçesinden, yüzey seviyesini Dh / cisim boyutundan türetir."""
     q = QUALITY[cfg.quality]
     bmin, bmax = meta["bbox_min"], meta["bbox_max"]
     ext = [bmax[i] - bmin[i] for i in range(3)]
@@ -374,7 +418,7 @@ def plan_mesh(meta: dict, cfg: RunConfig) -> dict:
         lmax = max(lmax_def, math.ceil(math.log2(max(d0 / target, 1.0))))
         lmax = min(lmax, 7)
         lmin = max(lmin_def, lmax - 1)
-        # iz bolgesi: cisimden 0.5L once, 3L sonra, yanlarda 0.6L
+        # iz bölgesi: cisimden 0.5L önce, 3L sonra, yanlarda 0.6L
         wlo, whi = [], []
         for i in range(3):
             if i == ax:
@@ -388,11 +432,11 @@ def plan_mesh(meta: dict, cfg: RunConfig) -> dict:
             wv = math.prod(whi[i] - wlo[i] for i in range(3))
             return 0.9 * (q["bg"] + wv / (d0 / 2 ** wl) ** 3
                           + 3 * meta["surface_area_m2"] / (d0 / 2 ** lmx) ** 2)
-        while estimate(lmax, lmin, wake_level) > q["cap"] and lmax > lmax_def:
+        while estimate(lmax, lmin, wake_level) > q["çap"] and lmax > lmax_def:
             lmax -= 1
             lmin = max(lmin_def, lmax - 1)
             wake_level = max(1, lmin - 1)
-        while estimate(lmax, lmin, wake_level) > q["cap"] and wake_level > 1:
+        while estimate(lmax, lmin, wake_level) > q["çap"] and wake_level > 1:
             wake_level -= 1
         extra_geom.append(f"    wakeBox\n    {{\n        type searchableBox;\n        min {vec(wlo)};\n        max {vec(whi)};\n    }}")
         refine_regions.append(f"        wakeBox\n        {{\n            mode inside;\n            levels ((1e15 {wake_level}));\n        }}")
@@ -403,34 +447,34 @@ def plan_mesh(meta: dict, cfg: RunConfig) -> dict:
         est = estimate(lmax, lmin, wake_level)
         resolved = d0 / 2 ** lmax
         if resolved > 1.5 * target:
-            warnings.append(f"MESH_RESOLUTION: cisim yuzeyinde hucre {resolved*1e3:.2g} mm (hedef {target*1e3:.2g} mm); "
-                            "Cd yalnizca goreli kiyas icin kullanilmali.")
+            warnings.append(f"MESH_RESOLUTION: cisim yüzeyinde hücre {resolved*1e3:.2g} mm (hedef {target*1e3:.2g} mm); "
+                            "Cd yalnızca göreli kıyas için kullanılmalı.")
         if cfg.quality == "fast":
-            warnings.append("FAST_QUALITY: fast modda Cd/Fd yalnizca goreli kiyas icindir.")
+            warnings.append("FAST_QUALITY: fast modda Cd/Fd yalnızca göreli kıyas içindir.")
     else:
         dh = meta.get("dh_min_m") or meta["dh_m"]
-        # Butce akiskan hacmine gore: L-dirsek gibi seyrek geometride sinir kutusu cogunlukla bostur.
+        # Bütçe akışkan hacmine göre: L-dirsek gibi seyrek geometride sınır kutusu çoğunlukla boştur.
         vraw = max(math.prod(ext), 1e-30)
         d0 = (max(meta["volume_m3"], 1e-30) / q["bg"]) ** (1 / 3)
-        d0 = max(d0, (vraw / 3.0e6) ** (1 / 3))  # blockMesh kutusu en fazla ~3M hucre (RAM korumasi)
+        d0 = max(d0, (vraw / 3.0e6) ** (1 / 3))  # blockMesh kutusu en fazla ~3M hücre (RAM koruması)
         pad = 1.5 * d0 + 0.02 * max(ext)
         lo = [bmin[i] - pad for i in range(3)]
         hi = [bmax[i] + pad for i in range(3)]
         size = [hi[i] - lo[i] for i in range(3)]
-        # Ic akista arka plan hucresi zaten Dh'ye gore boyutlanir; yuzey seviyesi Dh hedefinden turetilir
-        # (kalite seviyeleri burada ust sinirdir; aksi halde ince borularda ag gereksiz yere patlar).
+        # İç akışta arka plan hücresi zaten Dh'ye göre boyutlanır; yüzey seviyesi Dh hedefinden türetilir
+        # (kalite seviyeleri burada üst sınırdır; aksi halde ince borularda ağ gereksiz yere patlar).
         target = dh / q["n_dh"]
         lmax = min(max(lmax_def - 1, 1, math.ceil(math.log2(max(d0 / target, 1.0)))), 6)
         lmin = max(0, lmax - 1)
-        inner = 0  # hacim zaten arka plan hucresiyle cozuluyor; inceltme yalnizca duvar bandinda
+        inner = 0  # hacim zaten arka plan hücresiyle çözülüyor; inceltme yalnızca duvar bandında
 
         def estimate(lmx, inn):
-            # 0.45: snappy kesilen hucreleri atar (boru/manifold olcumleriyle kalibre edildi)
+            # 0.45: snappy kesilen hücreleri atar (boru/manifold ölçümleriyle kalibre edildi)
             return 0.45 * (meta["volume_m3"] / (d0 / 2 ** inn) ** 3
                            + 2 * meta["surface_area_m2"] / (d0 / 2 ** lmx) ** 2)
-        while estimate(lmax, inner) > q["cap"] and inner > 0:
+        while estimate(lmax, inner) > q["çap"] and inner > 0:
             inner -= 1
-        while estimate(lmax, inner) > q["cap"] and lmax > 1:
+        while estimate(lmax, inner) > q["çap"] and lmax > 1:
             lmax -= 1
             lmin = max(0, lmax - 1)
             inner = min(inner, lmin)
@@ -442,8 +486,8 @@ def plan_mesh(meta: dict, cfg: RunConfig) -> dict:
         est = estimate(lmax, inner)
         resolved = d0 / 2 ** lmax
         if resolved > 1.5 * target:
-            warnings.append(f"MESH_RESOLUTION: Dh basina ~{dh/resolved:.1f} hucre (hedef {q['n_dh']}); "
-                            "daha ince kalite (--quality fine) onerilir.")
+            warnings.append(f"MESH_RESOLUTION: Dh başına ~{dh/resolved:.1f} hücre (hedef {q['n_dh']}); "
+                            "daha ince kalite (--quality fine) önerilir.")
 
     n = [max(3, round(size[i] / d0)) for i in range(3)]
     return {"lo": lo, "hi": hi, "n": n, "d0": d0, "lmin": lmin, "lmax": lmax, "names": names,
@@ -478,7 +522,7 @@ def physics_values(meta: dict, cfg: RunConfig) -> dict:
 
 
 def setup_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, add_layers: bool) -> dict:
-    """master_template/ -> calisma klasoru; tum {{...}} alanlari doldurulur."""
+    """master_template/ -> çalışma klasörü; tüm {{...}} alanları doldurulur."""
     phys = physics_values(meta, cfg)
     tpl = TEMPLATE_DIR
     snip = {p.stem: p.read_text() for p in (tpl / "snippets").glob("*.tmpl")}
@@ -567,7 +611,7 @@ def read_boundary(case: Path) -> dict[str, int]:
 
 
 def make_watchdog(u_ref: float):
-    """simpleFoam satirlarini inceler; iraksama gorurse sebep dondurur (surec aninda durdurulur)."""
+    """simpleFoam satırlarını inceler; ıraksama görürse sebep döndürür (süreç anında durdurulur)."""
     u_limit = max(50.0 * abs(u_ref), 100.0)
     pat_umax = re.compile(r"max\(mag\(U\)\) = ([^\s]+)")
     pat_cont = re.compile(r"sum local = ([^\s,]+)")
@@ -575,30 +619,30 @@ def make_watchdog(u_ref: float):
     def check(line: str):
         low = line.lower()
         if ("floating point exception" in low or "sigfpe::sighandler" in low) and "trapping" not in low:
-            return "iraksama: Floating point exception"
+            return "ıraksama: Floating point exception"
         if "residual = nan" in low or "= -nan" in low or " nan," in low:
-            return "iraksama: NaN artik"
+            return "ıraksama: NaN artık"
         m = pat_cont.search(line)
         if m:
             try:
                 v = float(m.group(1))
                 if not math.isfinite(v) or v > 1.0:
-                    return f"iraksama: sureklilik hatasi {v:.3g}"
+                    return f"ıraksama: süreklilik hatası {v:.3g}"
             except ValueError:
-                return "iraksama: sureklilik hatasi okunamadi (NaN)"
+                return "ıraksama: süreklilik hatası okunamadı (NaN)"
         m = pat_umax.search(line)
         if m:
             try:
                 v = float(m.group(1))
                 if not math.isfinite(v) or v > u_limit:
-                    return f"iraksama: max|U| = {v:.3g} m/s (> {u_limit:.0f})"
+                    return f"ıraksama: max|U| = {v:.3g} m/s (> {u_limit:.0f})"
             except ValueError:
-                return "iraksama: max|U| NaN"
+                return "ıraksama: max|U| NaN"
         return None
     return check
 
 
-# ----------------------------------------------------------------------------- ana akis
+# ----------------------------------------------------------------------------- ana akış
 @dataclass
 class CaseResult:
     case_dir: Path
@@ -624,12 +668,58 @@ def time_dirs(case: Path) -> list[Path]:
 
 
 def prune_time_dirs(case: Path) -> None:
-    """Yalnizca 0/ ve son yakinsamis zaman klasoru kalir (%80 disk tasarrufu)."""
+    """Yalnızca 0/ ve son yakınsamış zaman klasörü kalır (%80 disk tasarrufu)."""
     tds = time_dirs(case)
     for d in tds[1:-1]:
         shutil.rmtree(d, ignore_errors=True)
     for p in case.glob("processor*"):
         shutil.rmtree(p, ignore_errors=True)
+
+
+def use_parallel_mesh(cfg: RunConfig, plan: dict, cores: int) -> bool:
+    """--mesh-parallel on|off|auto. auto: çekirdek > 1 ve ağ tahmini PAR_MESH_MIN_CELLS üzerinde."""
+    mode = (cfg.mesh_parallel or "auto").lower()
+    if cores <= 1 or mode == "off":
+        return False
+    return mode == "on" or plan.get("estimate", 0) >= PAR_MESH_MIN_CELLS
+
+
+def _snappy_parallel(case: Path, cores: int, runner: "StageRunner", remaining) -> bool:
+    """decomposePar -> mpirun snappyHexMesh -parallel -> reconstructParMesh -constant.
+
+    Başarıda True. MPI/ayrıştırma hatasında False (çağıran seri snappy'ye düşer); zaman aşımı ise
+    CFDError olarak yükselir (seri tekrar daha da uzun sürerdi).
+    """
+    def clean_proc():
+        for p in case.glob("processor*"):
+            shutil.rmtree(p, ignore_errors=True)
+
+    clean_proc()
+    rc, _ = runner.run(["decomposePar", "-force"], "decomposePar.mesh", "MESH", min(120, remaining()),
+                       raise_on_fail=False)
+    if rc != 0:
+        if runner.last_reason and "zaman" in runner.last_reason:
+            raise CFDError("MESH", f"decomposePar: {runner.last_reason}", code="TIMEOUT",
+                           hint=_hint_for("MESH", runner.last_reason))
+        clean_proc()
+        return False
+    rc, lines = runner.run(["mpirun", "--oversubscribe", "-np", str(cores), "snappyHexMesh", "-overwrite",
+                            "-parallel"], "snappyHexMesh", "MESH", remaining(), raise_on_fail=False)
+    if rc != 0:
+        reason = runner.last_reason
+        if reason:  # zaman aşımı / takılma: seri tekrar anlamsız
+            clean_proc()
+            raise CFDError("MESH", f"snappyHexMesh: {reason}", code="TIMEOUT",
+                           last_lines=_key_lines(lines), hint=_hint_for("MESH", reason))
+        (case / "log.snappyHexMesh").rename(case / "log.snappyHexMesh.mpi_failed")
+        clean_proc()
+        return False
+    rc, _ = runner.run(["reconstructParMesh", "-constant"], "reconstructParMesh", "MESH", remaining(),
+                       raise_on_fail=False)
+    clean_proc()
+    if rc != 0:
+        return False
+    return True
 
 
 def mesh_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, runner: StageRunner,
@@ -641,11 +731,12 @@ def mesh_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, ru
     def remaining():
         left = t_mesh - (time.time() - t0)
         if left <= 0:
-            raise CFDError("MESH", f"Ag asamasi {t_mesh:.0f} sn sert sinirini asti", code="TIMEOUT",
-                           hint="--quality fast veya daha buyuk --timeout deneyin.")
+            raise CFDError("MESH", f"Ağ aşaması {t_mesh:.0f} sn sert sınırını aştı", code="TIMEOUT",
+                           hint="--quality fast veya daha büyük --timeout deneyin.")
         return left
 
     add_layers = plan["layers"]
+    par_mesh = use_parallel_mesh(cfg, plan, cores)
     for attempt in (1, 2):
         for d in ("polyMesh",):
             shutil.rmtree(case / "constant" / d, ignore_errors=True)
@@ -654,37 +745,47 @@ def mesh_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, ru
         runner.run(["blockMesh"], "blockMesh", "MESH", remaining())
         echo("  [MESH] surfaceFeatureExtract (includedAngle 150)")
         runner.run(["surfaceFeatureExtract"], "surfaceFeatureExtract", "MESH", remaining())
-        echo(f"  [MESH] snappyHexMesh (yuzey seviye {plan['lmin']}-{plan['lmax']}, katman {'var' if add_layers else 'yok'})")
-        runner.run(["snappyHexMesh", "-overwrite"], "snappyHexMesh", "MESH", remaining())
+        lv = f"yüzey seviye {plan['lmin']}-{plan['lmax']}, katman {'var' if add_layers else 'yok'}"
+        if par_mesh:
+            echo(f"  [MESH] snappyHexMesh paralel ({cores} çekirdek, {lv})")
+            if not _snappy_parallel(case, cores, runner, remaining):
+                par_mesh = False
+                warnings.append("MESH_MPI_FALLBACK: paralel snappyHexMesh başarısız; seri snappyHexMesh kullanıldı.")
+                echo(f"  [MESH] paralel ağ başarısız -> seri snappyHexMesh ({lv})")
+                runner.run(["snappyHexMesh", "-overwrite"], "snappyHexMesh", "MESH", remaining())
+        else:
+            echo(f"  [MESH] snappyHexMesh ({lv})")
+            runner.run(["snappyHexMesh", "-overwrite"], "snappyHexMesh", "MESH", remaining())
         _, lines = runner.run(["checkMesh", "-constant"], "checkMesh", "MESH", remaining(), ok_codes=(0, 1))
         info = parse_checkmesh((case / "log.checkMesh").read_text(errors="replace").splitlines())
         if info["bad"] and add_layers and attempt == 1:
-            warnings.append("LAYERS_DROPPED: sinir tabakali ag checkMesh denetiminden gecemedi; katmansiz ag kullanildi.")
-            echo("  [MESH] katmanli ag kotu -> addLayers false ile yeniden uretiliyor")
+            warnings.append("LAYERS_DROPPED: sınır tabakalı ağ checkMesh denetiminden geçemedi; katmansız ağ kullanıldı.")
+            echo("  [MESH] katmanlı ağ kötü -> addLayers false ile yeniden üretiliyor")
             add_layers = False
             (case / "log.snappyHexMesh").rename(case / "log.snappyHexMesh.layers")
             (case / "log.checkMesh").rename(case / "log.checkMesh.layers")
-            (case / "log.blockMesh").unlink(missing_ok=True)
-            (case / "log.surfaceFeatureExtract").unlink(missing_ok=True)
+            for lf in ("blockMesh", "surfaceFeatureExtract", "decomposePar.mesh", "reconstructParMesh"):
+                (case / f"log.{lf}").unlink(missing_ok=True)
             continue
         break
     if info["bad"]:
-        raise CFDError("MESH", f"checkMesh denetimi basarisiz (hucre {info['cells']}, skewness {info['max_skew']:.2f}, "
+        raise CFDError("MESH", f"checkMesh denetimi başarısız (hücre {info['cells']}, skewness {info['max_skew']:.2f}, "
                        f"non-ortho {info['max_nonortho']:.1f})", code="BAD_MESH",
-                       last_lines=_key_lines(lines), hint="Geometriyi sadelestirin veya farkli --quality deneyin.")
+                       last_lines=_key_lines(lines), hint="Geometriyi sadeleştirin veya farklı --quality deneyin.")
     bnd = read_boundary(case)
     for p in meta["patches"]:
         if p not in bnd or bnd[p] == 0:
-            raise CFDError("MESH", f"'{p}' yamasi agda olusmadi (0 yuz).", code="PATCH_MISSING",
-                           hint="Agiz cok kucuk olabilir: --quality fine deneyin veya giris/cikis yonlerini kontrol edin.")
+            raise CFDError("MESH", f"'{p}' yaması ağda oluşmadı (0 yüz).", code="PATCH_MISSING",
+                           hint="Ağız çok küçük olabilir: --quality fine deneyin veya giriş/çıkış yönlerini kontrol edin.")
     if cfg.flow == "internal":
         leak = sum(v for k, v in bnd.items() if k.startswith("background"))
         if leak > 0:
-            raise CFDError("MESH", f"Ag sizintisi: dis kutu yuzeyleri agda kaldi ({leak} yuz).", code="MESH_LEAK",
-                           hint="Geometri kapali degil veya locationInMesh hacim disinda; CAD'i kontrol edin.")
+            raise CFDError("MESH", f"Ağ sızıntısı: dış kutu yüzeyleri ağda kaldı ({leak} yüz).", code="MESH_LEAK",
+                           hint="Geometri kapalı değil veya locationInMesh hacim dışında; CAD'i kontrol edin.")
     info["patch_faces"] = bnd
     info["layers"] = add_layers
-    echo(f"  [MESH] OK: {info['cells']} hucre, max skewness {info['max_skew']:.2f}, max non-ortho {info['max_nonortho']:.1f}")
+    info["parallel"] = cores if par_mesh else 1
+    echo(f"  [MESH] OK: {info['cells']} hücre, max skewness {info['max_skew']:.2f}, max non-ortho {info['max_nonortho']:.1f}")
     return info, warnings
 
 
@@ -735,21 +836,21 @@ def solve_case(case: Path, cfg: RunConfig, phys: dict, cores: int, runner: Stage
     if cores > 1:
         rc, lines = runner.run(["decomposePar", "-force"], "decomposePar", "SOLVER", 120, raise_on_fail=False)
         if rc != 0:
-            warnings.append("MPI_FALLBACK: decomposePar basarisiz; tek cekirdege dusuldu.")
+            warnings.append("MPI_FALLBACK: decomposePar başarısız; tek çekirdeğe düşüldü.")
             used = 1
-    echo("  [SOLVE] potentialFoam (baslangic alani yumusatma)")
+    echo("  [SOLVE] potentialFoam (başlangıç alanı yumuşatma)")
     rc, _ = runner.run(par(["potentialFoam"]) if used > 1 else ["potentialFoam"], "potentialFoam", "SOLVER",
                        min(120, t_solve), raise_on_fail=False)
     if rc != 0 and used > 1:
-        # MPI hatasi olabilir: tek cekirdekte potentialFoam'u yeniden dene
+        # MPI hatası olabilir: tek çekirdekte potentialFoam'u yeniden dene
         for p in case.glob("processor*"):
             shutil.rmtree(p, ignore_errors=True)
-        warnings.append("MPI_FALLBACK: paralel potentialFoam basarisiz; tek cekirdege dusuldu.")
+        warnings.append("MPI_FALLBACK: paralel potentialFoam başarısız; tek çekirdeğe düşüldü.")
         used = 1
         _reset_zero(case)
         rc, _ = runner.run(["potentialFoam"], "potentialFoam.serial", "SOLVER", min(120, t_solve), raise_on_fail=False)
     if rc != 0:
-        warnings.append("POTENTIAL_SKIPPED: potentialFoam basarisiz; standart baslangic alani kullanildi.")
+        warnings.append("POTENTIAL_SKIPPED: potentialFoam başarısız; standart başlangıç alanı kullanıldı.")
         if used == 1:
             _reset_zero(case)
         else:
@@ -758,12 +859,12 @@ def solve_case(case: Path, cfg: RunConfig, phys: dict, cores: int, runner: Stage
             _reset_zero(case)
             runner.run(["decomposePar", "-force"], "decomposePar.retry", "SOLVER", 120)
 
-    echo(f"  [SOLVE] simpleFoam ({cfg.turb}, {cfg.iters} iter, {used} cekirdek)")
+    echo(f"  [SOLVE] simpleFoam ({cfg.turb}, {cfg.iters} iter, {used} çekirdek)")
     left = max(t_solve - (time.time() - t0), 10)
     rc, lines = runner.run(par(["simpleFoam"]) if used > 1 else ["simpleFoam"], "simpleFoam", "SOLVER", left,
                            watchdog=watchdog, progress=progress, raise_on_fail=False)
     if rc != 0 and used > 1 and not runner.last_reason and state["iter"] < 2:
-        warnings.append("MPI_FALLBACK: paralel simpleFoam baslatilamadi; tek cekirdekte yeniden kosuldu.")
+        warnings.append("MPI_FALLBACK: paralel simpleFoam başlatılamadı; tek çekirdekte yeniden koşuldu.")
         used = 1
         for p in case.glob("processor*"):
             shutil.rmtree(p, ignore_errors=True)
@@ -775,20 +876,20 @@ def solve_case(case: Path, cfg: RunConfig, phys: dict, cores: int, runner: Stage
         rc, lines = runner.run(["simpleFoam"], "simpleFoam", "SOLVER", left, watchdog=watchdog, progress=progress)
     elif rc != 0:
         reason = runner.last_reason
-        raise CFDError("SOLVER", f"simpleFoam: {reason or 'cozucu durdu (zaman asimi / hata)'}",
+        raise CFDError("SOLVER", f"simpleFoam: {reason or 'çözücü durdu (zaman aşımı / hata)'}",
                        code="DIVERGED" if reason else "SOLVER_FAIL", last_lines=_key_lines(lines),
-                       hint=_hint_for("SOLVER", reason or "zaman asimi"))
+                       hint=_hint_for("SOLVER", reason or "zaman aşımı"))
     if state["res"]:
         state["history"].append((state["iter"], dict(state["res"])))
     if used > 1:
         runner.run(["reconstructPar", "-latestTime"], "reconstructPar", "SOLVER", 180)
-    echo(f"  [SOLVE] OK: {state['iter']} iterasyon, {'yakinsadi' if state['converged'] else 'iter siniri'}")
+    echo(f"  [SOLVE] OK: {state['iter']} iterasyon, {'yakınsadı' if state['converged'] else 'iter sınırı'}")
     return state, used, warnings
 
 
 def prepare_case(cfg: RunConfig, echo=print, lock: RunLock | None = None,
                  preview_file: str | None = None, work_suffix: str = "") -> tuple[Path, dict]:
-    """Calisma klasorunu (/tmp/cfd_work/<vaka>) acar ve geometriyi izole alt surecte hazirlar."""
+    """Çalışma klasörünü (/tmp/cfd_work/<vaka>) açar ve geometriyi izole alt süreçte hazırlar."""
     from core.cad import prepare_geometry
 
     name = safe_name(cfg.name or Path(cfg.source).stem) + work_suffix
@@ -797,19 +898,19 @@ def prepare_case(cfg: RunConfig, echo=print, lock: RunLock | None = None,
     case.mkdir(parents=True)
     if lock:
         lock.set_case(name)
-    echo("  [CAD] geometri hazirlaniyor (izole alt surec)")
+    echo("  [CAD] geometri hazırlanıyor (izole alt süreç)")
     meta = prepare_geometry(cfg.source, str(case / "constant" / "triSurface"), cfg.flow, cfg.scale,
                             cfg.force_scale, cfg.inlet_dir, cfg.outlet_dir, cfg.flow_dir,
                             timeout=cfg.stage_timeout("CAD"), extract_fluid=cfg.extract_fluid,
-                            preview_file=preview_file)
+                            preview_file=preview_file, simplify=cfg.simplify, simplify_size=cfg.simplify_size)
     return case, meta
 
 
 def run_prepared(cfg: RunConfig, case: Path, meta: dict, echo=print) -> CaseResult:
-    """Hazir geometri ile ag + cozum."""
+    """Hazır geometri ile ağ + çözüm."""
     runner = StageRunner(case, echo)
-    cores = resolve_cores(cfg.cores)
     plan = plan_mesh(meta, cfg)
+    cores = resolve_cores(cfg.cores, plan["estimate"])
     mesh, mwarn = mesh_case(case, meta, cfg, plan, cores, runner, echo)
     phys = physics_values(meta, cfg)
     solver, used, swarn = solve_case(case, cfg, phys, cores, runner, echo)
@@ -823,7 +924,7 @@ def run_case(cfg: RunConfig, echo=print, lock: RunLock | None = None) -> CaseRes
 
 
 def finalize_case(res: CaseResult, dest: Path, keep_mesh: bool) -> None:
-    """Sonuclari /tmp'den runs/<vaka>'ya aktarir; ara zamanlari ve (istenirse) agi siler."""
+    """Sonuçları /tmp'den runs/<vaka>'ya aktarır; ara zamanlari ve (istenirse) ağı siler."""
     case = res.case_dir
     prune_time_dirs(case)
     dest.mkdir(parents=True, exist_ok=True)
