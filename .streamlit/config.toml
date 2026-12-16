@@ -1,4 +1,8 @@
 # Cevrimdisi / kurumsal ag: dis sunuculara telemetri gonderilmez.
+[global]
+# Asistan formdaki alanlari Session State ile doldurur (onayla); varsayilan-deger uyarisi gereksiz.
+disableWidgetStateDuplicationWarning = true
+
 [browser]
 gatherUsageStats = false
 

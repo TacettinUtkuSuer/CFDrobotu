@@ -2,6 +2,16 @@
 
 Windows: `cfd.bat ...`  |  Docker içi / Linux: `python cfd_tool.py ...`  |  Yol: proje köküne göre.
 
+## ask — asistan (Türkçe anlatım -> sorular -> gerekçeli ayarlar)
+```
+cfd.bat ask "<serbest Türkçe metin>" -g <dosya> [-a id=değer ...] [--yes] [--dry-run | --run] [--name ad]
+```
+Soru kimlikleri: flow, flow_conflict, scale, fluid, custom_rho, custom_nu (cSt|cP|m2/s), inlet_dir, inflow
+(`"30 lpm"`, `"2 m/s"`, `"250 Pa"`, `"1 bar"`), speed_ext (`m/s|km/h|mach`), mach, flow_dir, closed_drive
+(thermal|vof), hot_wall / cold_wall (`"-x 40 C"`), vof_frac (%), heat_src (t|q|solid), wall_t, heat_w (`W|kW|W/m2`),
+material, t_in, rpm, goal. `id=?` = bilmiyorum (varsayılan, "varsayıldı" etiketiyle). Çıktıdaki eşdeğer `run`
+komutu ayarların tamamıdır.
+
 ## run — tekli analiz (varsayılan kalite: medium)
 ```
 cfd.bat run <dosya.step|klasör> (--vel <m/s> | --mach M | --flow-rate Q | --dp Pa) [--outlet-p ...]

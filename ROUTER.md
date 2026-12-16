@@ -10,6 +10,10 @@ Komutlar proje kökünden çalışır. Windows: `cfd.bat <komut>` | Docker içi:
 | "Sonuç ne diyor", uyarı/hata yorumu, ERROR_DIGEST  | docs/03_REPORT_READER.md  | kısa mühendislik yorumu       |
 | "Doğrula", "güvenilir mi", ağ bağımsızlığı, GCI    | docs/04_VALIDATION.md     | `validate` / `--mesh-study`   |
 
+Kullanıcı CFD bilmiyor / ayar vermeden derdini anlatıyorsa: arayüzde **Asistan** sekmesini önerin veya
+`cfd.bat ask "<kullanıcının cümlesi>" -g <dosya>` çalıştırın; eksik bilgiyi o sorar, modeli gerekçeyle seçer
+(`--yes`: bilinmeyenlere varsayılan, `--dry-run` / `--run`). Asistanın yazdığı eşdeğer `run` komutu düzenlenebilir.
+
 Hızlı karar:
 1. Dosya .step ve içinden akış geçiyorsa  -> `--flow internal` (varsayılan). Cisim etrafından akış -> `--flow external`.
    Cidarlı (içi boş) gerçek parça da olur: iç hacim otomatik çıkarılır (`--extract-fluid auto`, kapatmak: `off`).

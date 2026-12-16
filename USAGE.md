@@ -61,7 +61,32 @@ OpenFOAM metre ile çalışır. Varsayılan `--scale 0.001`, yani CAD'in **mm** 
 
 1. `baslat.bat`'a çift tıklayın. Motor başlar ve sekmesiz bir uygulama penceresi açılır (koyu tema; yazı tipleri
    gömülüdür, internet gerekmez). Üst çubukta motor durumu, kenar çubuğunda durum kartı ve bakım işlemleri bulunur.
-2. **1. Analiz (Run):** `geometries/` içinden dosya seçin veya STEP yükleyin; isterseniz **Hazır ayar** seçin
+2. **0. Asistan (önerilen başlangıç, CFD bilgisi gerekmez):**
+   - **1 · Geometri:** dosyayı seçin/yükleyin. Asistan parçayı inceler: boyut, düz uç yüzeyler, içi boş ağızlar ve
+     bunlardan iç / dış / kapalı hacim ile birim tahmini.
+   - **2 · Anlatın:** ne aktığını, ne kadar aktığını ve ne öğrenmek istediğinizi kendi cümlelerinizle yazın.
+     Örnekler: "Bu borudan dakikada 30 litre su geçecek, basınç kaybı?" · "Kutunun sol duvarı 40 °C, sağ duvarı
+     10 °C" · "Etrafından 72 km/sa rüzgâr esiyor, sürükleme kuvveti?" · "Alüminyum çip 5 W ısı üretiyor, 2 m/s hava" ·
+     "Tank yarısı su dolu, çalkalanma" · "Pompa çarkı 1450 devir/dk". Anlaşılanlar **Anladıklarım** tablosunda
+     kaynağıyla (yazdığınızdan / geometriden / cevabınız / varsayıldı) görünür.
+   - **Eksik bilgi** kartı: her seferinde tek soru; birim seçmeli. **Bilmiyorum** derseniz makul bir değer
+     kullanılır ve *varsayıldı* olarak işaretlenir. Yazdığınız ile geometri çelişirse (ör. "kapalı tank" ama
+     parçada ağızlar var) hangisinin doğru olduğu sorulur. Kapsam dışı fizik (yanma, parçacık, kaynama…) açıkça
+     belirtilir.
+   - **Hazır: şunu yapacağım** kartı: Re / Mach / Ra, tahmini süre ve her seçimin tek satırlık gerekçesi
+     (neden laminer, neden k-ω SST, neden ideal gaz…). Altında **Analiz formuyla karşılaştırma** tablosu:
+     yalnızca farklı ayarlar listelenir. Sizin elle değiştirdiğiniz veya hazır ayardan gelen değerler ✋ ile
+     işaretlenir ve kutuları **boş** gelir: işaretlemezseniz korunur. Elle seçiminiz fiziksel olarak sorunluysa
+     (ör. türbülanslı akışta laminer) uyarı çıkar ama yine değiştirilmez. **Seçilenleri uygula / Hepsini uygula /
+     Vazgeç**; uyguladıktan sonra **Geri al** son uygulamayı tamamen geri çevirir.
+   - **Başlat** kartı: 3B önizleme, ön kontrol ve analiz Analiz formundaki güncel ayarlarla (uyguladıklarınız +
+     koruduklarınız) başlar; kullanılacak komut şeffaflık için gösterilir.
+   - Bitince asistan **düz Türkçe sonuç** verir ("Basınç kaybı 1 800 Pa ≈ 0,018 bar …"), güven puanını yorumlar,
+     uyarıları sade dille açıklar ve **sonraki adım** düğmeleri önerir (ince ağla tekrarla, daha uzun çöz, zamana
+     bağlı çöz). Bunlar da önce karşılaştırma tablosunda gösterilir. Hata olursa ERROR_DIGEST yerine ne olduğunu ve
+     nasıl düzeltileceğini anlatır; gerekiyorsa ilgili soruyu (birim, giriş ağzı…) yeniden sorar.
+   - Asistan tamamen çevrimdışı ve kural tabanlıdır; internet / API anahtarı gerekmez.
+3. **1. Analiz (Run):** `geometries/` içinden dosya seçin veya STEP yükleyin; isterseniz **Hazır ayar** seçin
    (alanlar uygulama türüne göre dolar), ardından akış tipi (iç / dış / kapalı hacim), akışkan, model ve kaliteyi seçin.
    - **Sınır koşulları** kartı: hız / debi (birim seçmeli) / basınç farkı / fan eğrisi; dış akışta hız veya Mach;
      çıkış basınçları. Kapalı hacimde yalnızca yerçekimi yönü.
@@ -79,18 +104,18 @@ OpenFOAM metre ile çalışır. Varsayılan `--scale 0.001`, yani CAD'in **mm** 
      özet metrik kartlarını, güven puanını ve tavsiyeleri, sağlık denetimlerini, 3B sahneyi ve tam raporu gösterir;
      **PDF / XLSX oluştur** düğmeleri raporu indirilebilir dosyaya çevirir.
    - **Durdur** ile çalışan analiz, `mpirun`/`snappyHexMesh` dahil tüm alt süreçleriyle anında kesilir.
-3. **2. 3B Sonuç:** Biten her vakanın etkileşimli 3B sahnesi: renk alanı |U| veya p; katmanlar duvar/cisim yüzeyi
+4. **2. 3B Sonuç:** Biten her vakanın etkileşimli 3B sahnesi: renk alanı |U| veya p; katmanlar duvar/cisim yüzeyi
    (p seçiliyken duvar basınç dağılımı), X/Y/Z merkez kesitleri ve hıza göre renkli akım çizgileri; duvar saydamlığı ve
    renk kırpma sürgüleri. **Paylaşılabilir HTML hazırla** ile internetsiz her tarayıcıda açılan tek dosya üretilir.
    Canlı çıktıdaki **Raporu göster** düğmesi de 3B sahneyi raporun üstünde açar.
-4. **3. Optimizasyon & Tarama:** `geometries/*.py` betiğini seçip `opt` (min/max/bütçe, tek amaç / hedef değer
+5. **3. Optimizasyon & Tarama:** `geometries/*.py` betiğini seçip `opt` (min/max/bütçe, tek amaç / hedef değer
    veya çok amaçlı Pareto), `sweep` (değer listesi) veya **Hassasiyet** (tornado) çalıştırın; Pareto/tornado
    raporları aynı sekmede açılır.
-5. **4. Kıyaslama:** İki veya daha fazla vakayı seçip yan yana metrik ve kesit görselleri alın.
-6. **5. Arşiv:** `results.csv` tablosunu filtreleyin, tümünü Excel'e aktarın; herhangi bir vakanın raporunu (ve
+6. **4. Kıyaslama:** İki veya daha fazla vakayı seçip yan yana metrik ve kesit görselleri alın.
+7. **5. Arşiv:** `results.csv` tablosunu filtreleyin, tümünü Excel'e aktarın; herhangi bir vakanın raporunu (ve
    isterseniz 3B sahnesini) açın.
-7. **6. Doğrulama:** hızlı / tam / seçili doğrulama paketini çalıştırır, sapma tablosunu gösterir.
-8. Kenar çubuğundaki **Geçici Dosyaları Temizle** sahipsiz `/tmp` kalıntılarını siler.
+8. **6. Doğrulama:** hızlı / tam / seçili doğrulama paketini çalıştırır, sapma tablosunu gösterir.
+9. Kenar çubuğundaki **Geçici Dosyaları Temizle** sahipsiz `/tmp` kalıntılarını siler.
    **Eski ağı sil** ise belirtilen günden eski ağır klasörleri siler; raporlar korunur.
 
 ---
@@ -98,6 +123,17 @@ OpenFOAM metre ile çalışır. Varsayılan `--scale 0.001`, yani CAD'in **mm** 
 ## 3. CLI senaryoları
 
 Windows'ta `cfd.bat`, Linux/macOS'ta `docker compose exec -T cfd python cfd_tool.py` kullanın.
+
+### 3.0 Asistan ile (CFD bilgisi gerekmez)
+
+```bash
+cfd.bat ask "borudan dakikada 30 litre su geçiyor, basınç kaybı ne kadar?" -g geometries/test_pipe_internal.step
+```
+Eksik bilgi varsa terminalde tek tek sorar (boş Enter = bilmiyorum -> varsayılan). Etkileşimsiz kullanım:
+`-a id=değer` ile cevap verin (`-a "inflow=30 lpm" -a inlet_dir=-x -a "hot_wall=-x 40 C"`, `id=?` = bilmiyorum) veya
+`--yes` ile tüm bilinmeyenlere varsayılanı kullandırın. Asistan anladıklarını, kararlarını gerekçeleriyle ve
+**eşdeğer `run` komutunu** yazar; `--dry-run` ön kontrolü, `--run` analizi de başlatır. Sorular cevaplanmadan ve
+`--yes` verilmeden çağrılırsa soru listesini yazıp 2 koduyla çıkar (betiklerde güvenli).
 
 ### 3.1 İlk analiz
 

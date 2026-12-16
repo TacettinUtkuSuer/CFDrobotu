@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CFD_ENGINE ana CLI: run | opt | sweep | batch | compare | export | export3d | presets | validate | clean
+"""CFD_ENGINE ana CLI: ask | run | opt | sweep | batch | compare | export | export3d | presets | validate | clean
 
 Örnekler:
   python cfd_tool.py run geometries/test_pipe_internal.step --vel 2
@@ -15,6 +15,7 @@
   python cfd_tool.py batch vakalar.csv
   python cfd_tool.py export test_pipe_internal --pdf --xlsx
   python cfd_tool.py clean --days 7
+  python cfd_tool.py ask "borudan dakikada 30 litre su geçiyor, basınç kaybı?" -g geometries/test_pipe_internal.step
 """
 from __future__ import annotations
 
@@ -34,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from core import (ROOT, RUNS_DIR, STOP_EVENT, WORK_ROOT, CFDError, install_signal_handlers,  # noqa: E402
                   kill_all_active)
 from core import advisor as AD  # noqa: E402
+from core import assistant as AS  # noqa: E402
 from core import cfd as C  # noqa: E402
 from core import design as D  # noqa: E402
 from core import presets as PS  # noqa: E402
@@ -1245,6 +1247,117 @@ def cmd_validate(a) -> int:
     return 0 if rows and n_pass == len(rows) else 1
 
 
+# =============================================================================
+# ask: asistan (Türkçe anlatım -> eksik bilgi soruları -> gerekçeli ayarlar)
+# =============================================================================
+def _ask_value(q: dict, raw: str):
+    """Komut satırı / klavye cevabını soru türüne göre (değer, birim) yapar."""
+    raw = raw.strip()
+    kind = q["kind"]
+    if kind == "choice":
+        keys = [k for k, _ in q["options"]]
+        if raw.isdigit() and 1 <= int(raw) <= len(keys):
+            return keys[int(raw) - 1], None
+        if raw in keys:
+            return raw, None
+        raise ValueError(f"seçenekler: {', '.join(keys)}")
+    if kind == "number":
+        return float(raw.replace(",", ".")), None
+    toks = raw.replace(",", " ").split()
+    if kind == "dir_temp":
+        d = next(t for t in toks if t in AS.DIRS)
+        num = float(next(t for t in toks if t not in AS.DIRS and t.upper() not in ("C", "K")))
+        unit = "K" if any(t.upper() == "K" for t in toks) else "C"
+        return (d, num), unit
+    num = float(toks[0])
+    units = [u for u, _ in q["units"]]
+    unit = toks[1] if len(toks) > 1 else q.get("unit_default")
+    match = {u.lower(): u for u in units}
+    if unit and unit.lower() in match:
+        return num, match[unit.lower()]
+    raise ValueError(f"birimler: {', '.join(units)}")
+
+
+def cmd_ask(a) -> int:
+    text = " ".join(a.text)
+    st = AS.new_state()
+    st = AS.add_message(st, text)
+    src = a.geometry
+    if src:
+        try:
+            from core.cad import probe_geometry
+            st = AS.set_probe(st, src, probe_geometry(src))
+        except CFDError as e:
+            st = AS.set_probe(st, src, None)
+            echo(f"[UYARI] Geometri incelenemedi: {e.reason}")
+    for item in a.answer:
+        qid, _, val = item.partition("=")
+        q = next((x for x in AS.questions(st) if x["id"] == qid.strip()), None)
+        if q is None:
+            echo(f"[UYARI] '{qid}' şu an sorulan bir bilgi değil; atlandı.")
+            continue
+        if val.strip() in ("?", "bilmiyorum"):
+            st = AS.answer_unknown(st, q["id"])
+            continue
+        v, u = _ask_value(q, val)
+        st = AS.answer(st, q["id"], v, u)
+    echo("ASİSTAN · anladıklarım")
+    for name, val, srcl in AS.understood(st):
+        echo(f"  {name:<22} {val}   [{srcl}]")
+    for n in st["notes"]:
+        echo(f"  NOT: {n.split(': ', 1)[-1]}")
+    interactive = sys.stdin.isatty() and not a.yes
+    guard = 0
+    while AS.questions(st) and guard < 30:
+        guard += 1
+        q = AS.questions(st)[0]
+        if not interactive:
+            if a.yes:
+                st = AS.answer_unknown(st, q["id"])
+                echo(f"  [varsayıldı] {q['text']} -> {q['default_label']}")
+                continue
+            echo("\nEksik bilgi var; şu sorular cevaplanmalı (--answer id=değer, bilmiyorsanız id=? veya --yes):")
+            for x in AS.questions(st):
+                opts = ", ".join(k for k, _ in x["options"]) or ", ".join(u for u, _ in x["units"])
+                echo(f"  {x['id']:<12} {x['text']}" + (f"  [{opts}]" if opts else "")
+                     + f"  (bilmiyorum -> {x['default_label']})")
+            return 2
+        echo(f"\n? {q['text']}" + (f"\n  ({q['why']})" if q["why"] else ""))
+        for i, (k, lbl) in enumerate(q["options"], 1):
+            echo(f"   {i}) {lbl}")
+        if q["units"]:
+            echo("   birimler: " + ", ".join(u for u, _ in q["units"]))
+        raw = input(f"  cevap (boş = bilmiyorum -> {q['default_label']}): ").strip()
+        if not raw:
+            st = AS.answer_unknown(st, q["id"])
+            continue
+        try:
+            v, u = _ask_value(q, raw)
+            st = AS.answer(st, q["id"], v, u)
+        except (ValueError, StopIteration) as e:
+            echo(f"  anlaşılamadı ({e}); tekrar deneyin.")
+    if not src:
+        echo("\nGeometri verilmedi: -g geometries/<dosya>.step ekleyin.")
+        return 2
+    prop = AS.decide(st)
+    s = prop["settings"]
+    if a.name:
+        s["name"] = a.name
+    echo("\nASİSTAN · kararlar ve gerekçeleri")
+    for r in prop["reasons"]:
+        echo(f"  • {r}")
+    for x in prop["assumptions"]:
+        echo(f"  ~ varsayıldı: {x}")
+    est = prop["estimates"]
+    echo(f"  Tahmini süre ~{est.get('minutes', '?')} dk (Re ≈ {AS._th(est['Re'])}, Ma ≈ {est['Ma']:.3f})")
+    run_args = ["run", src, *AS.to_args(s), "--name", s["name"]]
+    echo("\nEşdeğer komut:\n  python cfd_tool.py " + " ".join(f'"{x}"' if (" " in x or ";" in x) else x
+                                                         for x in run_args))
+    if a.run or a.dry_run:
+        return main(run_args + (["--dry-run"] if a.dry_run and not a.run else []))
+    return 0
+
+
 def _du(p: Path) -> int:
     if p.is_file():
         return p.stat().st_size
@@ -1255,6 +1368,16 @@ def _du(p: Path) -> int:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="cfd_tool", description="CFD_ENGINE - yerel sanal rüzgâr tüneli ve akış test masası")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("ask", help="Asistan: Türkçe anlatımdan analiz kur (eksik bilgiyi sorar, modeli gerekçeyle seçer)")
+    p.add_argument("text", nargs="+", help='Serbest Türkçe metin: "borudan 30 L/dk su geçiyor, basınç kaybı?"')
+    p.add_argument("-g", "--geometry", help="Geometri dosyası (.step/.stl veya STL klasörü)")
+    p.add_argument("-a", "--answer", action="append", default=[],
+                   help="Soru cevabı: id=değer (ör. inflow=\"30 lpm\", fluid=water, hot_wall=\"-x 40 C\"); ? = bilmiyorum")
+    p.add_argument("--yes", action="store_true", help="Cevaplanmayan sorularda varsayılanı kullan (varsayıldı olarak)")
+    p.add_argument("--dry-run", action="store_true", help="Ayarları kurup ön kontrolü çalıştır")
+    p.add_argument("--run", action="store_true", help="Ayarları kurup analizi başlat")
+    p.add_argument("--name", help="Vaka adı (varsayılan: <dosya>_asistan)")
 
     p = sub.add_parser("run", help="Tekli analiz")
     p.add_argument("source", help=".step/.stl dosyası veya inlet/outlet/wall STL klasörü")
@@ -1393,7 +1516,7 @@ def main(argv=None) -> int:
     if args.cmd != "clean":
         C.sweep_orphans()
     try:
-        return {"run": cmd_run, "opt": cmd_opt, "sweep": cmd_sweep, "compare": cmd_compare, "batch": cmd_batch, "sens": cmd_sens,
+        return {"ask": cmd_ask, "run": cmd_run, "opt": cmd_opt, "sweep": cmd_sweep, "compare": cmd_compare, "batch": cmd_batch, "sens": cmd_sens,
                 "export": cmd_export, "presets": cmd_presets, "export3d": cmd_export3d, "clean": cmd_clean,
                 "validate": cmd_validate}[args.cmd](args)
     except CFDError as err:
