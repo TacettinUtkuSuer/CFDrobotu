@@ -1,0 +1,12 @@
+    liquidVolume
+    {
+        type            volFieldValue;
+        libs            (fieldFunctionObjects);
+        fields          (alpha.water);
+        operation       volIntegrate;
+        regionType      all;
+        writeFields     false;
+        executeControl  timeStep;
+        writeControl    timeStep;
+        log             false;
+    }

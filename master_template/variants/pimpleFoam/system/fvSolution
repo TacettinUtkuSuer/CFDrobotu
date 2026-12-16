@@ -28,6 +28,13 @@ solvers
         relTol          0;
     }
 
+    "pcorr.*"
+    {
+        $p;
+        tolerance       1e-3;
+        relTol          0;
+    }
+
     "(U|k|omega|epsilon)"
     {
         solver          smoothSolver;
@@ -48,6 +55,8 @@ PIMPLE
     nOuterCorrectors {{N_OUTER}};
     nCorrectors     2;
     nNonOrthogonalCorrectors 1;
+    correctPhi      yes;            // kayan ağ (AMI): ağ hareketinden sonra akı düzeltmesi
+    moveMeshOuterCorrectors no;
 }
 
 relaxationFactors

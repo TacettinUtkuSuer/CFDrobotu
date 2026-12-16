@@ -61,25 +61,34 @@ OpenFOAM metre ile çalışır. Varsayılan `--scale 0.001`, yani CAD'in **mm** 
 
 1. `baslat.bat`'a çift tıklayın. Motor başlar ve sekmesiz bir uygulama penceresi açılır (koyu tema; yazı tipleri
    gömülüdür, internet gerekmez). Üst çubukta motor durumu, kenar çubuğunda durum kartı ve bakım işlemleri bulunur.
-2. **1. Analiz (Run):** `geometries/` içinden dosya seçin veya STEP yükleyin; akış tipi, akışkan, fizik modeli ve kaliteyi seçin.
-   - **Sınır koşulları** kartı: hız / debi (birim seçmeli) / basınç farkı; dış akışta hız veya Mach; çıkış basınçları.
-   - **Fizik** kartı: giriş sıcaklığı, çalışma basıncı, duvar ısıl koşulu, zamana bağlı çözüm (bitiş süresi, Courant)
-     ve **Dönen bölge (MRF)** ayarları. **Ağ bağımsızlığı** anahtarı 3 ağ + GCI çalıştırır.
+2. **1. Analiz (Run):** `geometries/` içinden dosya seçin veya STEP yükleyin; isterseniz **Hazır ayar** seçin
+   (alanlar uygulama türüne göre dolar), ardından akış tipi (iç / dış / kapalı hacim), akışkan, model ve kaliteyi seçin.
+   - **Sınır koşulları** kartı: hız / debi (birim seçmeli) / basınç farkı / fan eğrisi; dış akışta hız veya Mach;
+     çıkış basınçları. Kapalı hacimde yalnızca yerçekimi yönü.
+   - **Isıl, zaman ve dönen bölge** kartı: giriş sıcaklığı, çalışma basıncı, duvar ısıl koşulu (sıcaklık, ısı akısı,
+     yön bazlı sıcaklık), kaldırma kuvveti, zamana bağlı çözüm ve zamanla değişen giriş, **Dönen bölge (MRF / AMI)**.
+   - **Gelişmiş fizik** kartı: duvar pürüzü, gözenekli bölge, iki faz (VOF), eşlenik ısı (cisim malzemesi + ısı
+     üretimi), önceki çözümden devam ve başka vakadan başlangıç alanı. **Ağ bağımsızlığı** anahtarı 3 ağ + GCI çalıştırır.
+   - **Toplu vaka (CSV)** bölümü: CSV yükle, önizle, paralel toplu işi başlat, toplu Excel'i indir.
    - **🧊 3B Önizleme** modeli döndürülebilir 3B olarak gösterir: giriş yeşil, çıkışlar kırmızı/turuncu, duvar yarı saydam,
      akış yönü oklarla; cidarlı parçada orijinal gövde de soluk gösterilir. Üstte boyut, hacim, Dh/Aref; altta
      ağız tablosu (Dh, alan, merkez, normal). Dosya yükleyince önizleme kendiliğinden açılır. Çalışan analizi beklemez.
    - **Ön kontrol (dry-run)** yaklaşık 2 saniye sürer ve hataları ağ kurmadan bulur.
    - **Analizi başlat** ile koşum başlar. Alttaki **Canlı çıktı** panelinde aşama göstergesi (Geometri → Ağ → Çözüm →
      Rapor), çözücü ilerleme çubuğu (iterasyon veya zamana bağlıda benzetim süresi %) ve son 80 satır akar; tarayıcı dönmez. Bitince **Sonuçları aç**
-     özet metrik kartlarını, sağlık denetimlerini, 3B sahneyi ve tam raporu gösterir.
+     özet metrik kartlarını, güven puanını ve tavsiyeleri, sağlık denetimlerini, 3B sahneyi ve tam raporu gösterir;
+     **PDF / XLSX oluştur** düğmeleri raporu indirilebilir dosyaya çevirir.
    - **Durdur** ile çalışan analiz, `mpirun`/`snappyHexMesh` dahil tüm alt süreçleriyle anında kesilir.
 3. **2. 3B Sonuç:** Biten her vakanın etkileşimli 3B sahnesi: renk alanı |U| veya p; katmanlar duvar/cisim yüzeyi
    (p seçiliyken duvar basınç dağılımı), X/Y/Z merkez kesitleri ve hıza göre renkli akım çizgileri; duvar saydamlığı ve
    renk kırpma sürgüleri. **Paylaşılabilir HTML hazırla** ile internetsiz her tarayıcıda açılan tek dosya üretilir.
    Canlı çıktıdaki **Raporu göster** düğmesi de 3B sahneyi raporun üstünde açar.
-4. **3. Optimizasyon & Tarama:** `geometries/*.py` betiğini seçip `opt` (min/max/bütçe) veya `sweep` (değer listesi) çalıştırın.
+4. **3. Optimizasyon & Tarama:** `geometries/*.py` betiğini seçip `opt` (min/max/bütçe, tek amaç / hedef değer
+   veya çok amaçlı Pareto), `sweep` (değer listesi) veya **Hassasiyet** (tornado) çalıştırın; Pareto/tornado
+   raporları aynı sekmede açılır.
 5. **4. Kıyaslama:** İki veya daha fazla vakayı seçip yan yana metrik ve kesit görselleri alın.
-6. **5. Arşiv:** `results.csv` tablosunu filtreleyin; herhangi bir vakanın raporunu (ve isterseniz 3B sahnesini) açın.
+6. **5. Arşiv:** `results.csv` tablosunu filtreleyin, tümünü Excel'e aktarın; herhangi bir vakanın raporunu (ve
+   isterseniz 3B sahnesini) açın.
 7. **6. Doğrulama:** hızlı / tam / seçili doğrulama paketini çalıştırır, sapma tablosunu gösterir.
 8. Kenar çubuğundaki **Geçici Dosyaları Temizle** sahipsiz `/tmp` kalıntılarını siler.
    **Eski ağı sil** ise belirtilen günden eski ağır klasörleri siler; raporlar korunur.
@@ -238,8 +247,134 @@ cfd.bat validate --quick
 cfd.bat validate
 ```
 - Hızlı paket (~3 dk): laminer boru (Shah), debi ve basınç sınır koşulları, ısı/enerji dengesi.
-- Tam paket: türbülanslı boru (Colebrook), küre Cd, Mach 2 koni (Taylor-Maccoll), silindir Re 100 (Strouhal),
-  dönen küre (MRF, Stokes torku). Sapma raporu: `runs/validation_report.html`. Ayrıntı: `docs/04_VALIDATION.md`.
+- Hızlı paket (~3 dk) ayrıca gözenekli tapa, fan eğrisi ve zamanla değişen giriş (rampa) vakalarını içerir.
+- Tam paket: türbülanslı boru (Colebrook), pürüzlü boru, küre Cd, Mach 2 koni (Taylor-Maccoll), süpersonik lüle
+  (izantropik), silindir Re 100 (Strouhal), dönen küre (MRF ve AMI, Stokes torku), doğal taşınım kavitesi (Ra 1e5),
+  VOF hidrostatik, eşlenik ısı (ısıtılan küre). Sapma raporu: `runs/validation_report.html`.
+  Ayrıntı: `docs/04_VALIDATION.md`. Rapor birikimlidir: tek vaka koşmak diğerlerinin son sonucunu silmez.
+
+### 3.4i Hazır ayarlar (preset)
+
+```bash
+cfd.bat presets
+```
+```bash
+cfd.bat run boru.step --preset su-borusu --flow-rate 30lpm
+```
+- `hava-kanali`, `su-borusu`, `fan`, `supersonik-lule`, `elektronik-sogutma`, `dis-aero`, `girdap`, `isi-esanjoru`.
+- Hazır ayar yalnızca varsayılanları değiştirir; komut satırında verdiğiniz her bayrak onu ezer. Sınır koşulu
+  bilerek hazır ayara konmaz (her preset önerilen koşulu listeler). Arayüzde "Hazır ayar" seçici aynı işi yapar.
+
+### 3.4j Pürüzlülük, gözenekli bölge, fan eğrisi, zamanla değişen giriş
+
+```bash
+cfd.bat run boru.step --flow-rate 30lpm --turb kEpsilon --roughness 0.045
+```
+```bash
+cfd.bat run kanal.step --vel 1 --porous "box=40,-10,-10,60,10,10;dp=50@1,180@2"
+```
+```bash
+cfd.bat run kanal.step --fan-curve "0:300,20:200,40:0"
+```
+```bash
+cfd.bat run kanal.step --flow-rate 10lpm --transient --end-time 2 --inlet-table "rampa:0.5"
+```
+- `--roughness ks` [mm]: duvar fonksiyonuna kum pürüzü (çelik ~0,045, döküm ~0,26). k-ε önerilir (k-ω SST pürüzlü
+  duvarda sürtünmeyi ~%15 düşük verir; doğrulamada k-ε %-8,6).
+- `--porous`: kutu (model birimi) içinde Darcy-Forchheimer bölgesi. `d=..;f=..` katsayıları veya ölçülmüş
+  `dp=Pa@m/s` çiftleri (katsayılar otomatik uydurulur, `len=` kalınlık). `dir=x` ana yön, yanal direnç ×1000.
+- `--fan-curve "Q[L/dk]:p[Pa],..."`: girişte fan basınç artışı eğrisi; çalışma noktası (debi, basınç) sonuçtan çıkar.
+- `--inlet-table`: sınır koşulu değerinin zamana göre çarpanı. `t:f,...` tablo, `rampa:süre`, `puls:genlik,Hz[,ort]`.
+  Yalnızca `--transient` ile.
+
+### 3.4k Doğal taşınım, kapalı hacim ve kaldırma kuvveti
+
+```bash
+cfd.bat run kutu.step --flow closed --gravity -z --wall-t "-x=310,+x=290" --turb laminar --iter 3000
+```
+- `--flow closed`: giriş/çıkışsız hacim (oda, kutu, kavite). Düz duvarlar yönlerine göre `wall_px`, `wall_mx`, …
+  olarak ayrılır; `--wall-t "-x=310,+x=290"` her yöne ayrı sıcaklık verir (verilmeyenler adyabatik).
+- `--gravity -z` (veya `0,0,-9.81`): buoyantSimpleFoam / buoyantPimpleFoam (p_rgh). Gazda ideal gaz, suda Boussinesq.
+- Rapor: ortalama Nusselt (sıcak ve soğuk duvar; ikisi eşit olmalı = enerji dengesi), Rayleigh, duvar başına ısı ve
+  ortalama basınç. Ra > 1e9 türbülanslı rejimdir (k-ω SST).
+- İç akışta `--gravity` karışık taşınım (ısıtılan dikey kanal) için de kullanılabilir.
+
+### 3.4l Kavitasyon göstergesi (su)
+
+Su ile her iç akışta en düşük mutlak basınç izlenir: `p_min_abs_pa`, buhar basıncı (Antoine, T_giriş'te),
+kavitasyon sayısı σ ve pay. `CAVITATION` uyarısı p_min < p_buhar (kavitasyon var) veya pay < 0,2·p_op (risk) olduğunda
+çıkar. Tek fazlı çözücü buharı modellemez: uyarı varsa `--p-op` yükseltin veya geometriyi yumuşatın.
+
+### 3.4m İki faz su/hava (VOF, serbest yüzey)
+
+```bash
+cfd.bat run tank.step --flow closed --gravity -z --vof "box=-50,-50,-50,50,50,-10" --transient --end-time 2
+```
+```bash
+cfd.bat run kanal.step --vel 0.5 --gravity -z --vof "inlet=water" --transient --end-time 5
+```
+- interFoam; `box=` başlangıçta suyla dolu kutu (model birimi), `inlet=water|air` girişten gelen faz.
+- Rapor: toplam sıvı hacmi ve değişimi (korunum denetimi), kapalı hacimde duvar ortalama basınçları.
+- Zaman adımı hem Co hem arayüz Courant sayısıyla (maxAlphaCo) sınırlanır; varsayılan 0,5.
+
+### 3.4n Kayan ağ (AMI) ile dönen parça
+
+```bash
+cfd.bat run pervane_kanal.step --vel 2 --rpm 600 --rot-mode ami --end-time 0.5
+```
+- `--rot-mode ami`: rotor bölgesi gerçekten döner (createBaffles ile cyclicAMI arayüzü, solidBody hareketi).
+  Rotor-stator etkileşimi ve zamana bağlı tork için. MRF'den ~10 kat yavaştır; kararlı ortalama için MRF yeterlidir.
+- Zamana bağlı çözüm otomatik açılır. Kaldırma kuvvetiyle birlikte kullanılamaz.
+
+### 3.4o Eşlenik ısı transferi (CHT): ısıtılan katı cisim
+
+```bash
+cfd.bat run sogutucu.step --flow external --vel 2 --solid aluminum --solid-q 15 --iter 2500
+```
+- Dış akışta cisim ısı ileten katı bölge olur (chtMultiRegionSimpleFoam). Malzeme: `aluminum`, `copper`, `steel`,
+  `plastic` veya `"k=16,rho=7900,cp=500"`. `--solid-q` katıda üretilen toplam ısı [W] (çip, direnç).
+- Ağ: cisim snappyHexMesh'te `solid` hücre bölgesi, geri kalanı `fluid`; `splitMeshRegions` iki bölgeye ayırır.
+  Arayüzde sıcaklık ve ısı akısı süreklidir (turbulentTemperatureCoupledBaffleMixed).
+- Rapor: katı T_max / T_ort, yüzey ortalama T, arayüzden geçen ısı (= kaynak, `CHT_BALANCE` denetimi), cisim h ve Nu.
+- Katının ısıl zaman sabiti uzundur: en az 2000-3000 iterasyon verin. Çözüm tek çekirdekte koşar (ağ paralel).
+- Şimdilik kararlı ve dış akış içindir; kaldırma, dönen bölge, gözenekli bölge ile birlikte kullanılamaz.
+
+### 3.4p Devam etme ve başlangıç alanı
+
+```bash
+cfd.bat run parca.step --vel 2 --iter 500 --resume
+```
+```bash
+cfd.bat run parca.step --vel 2 --quality fine --init-from parca_medium
+```
+- `--resume`: aynı vaka adının son zaman klasöründen ve kayıtlı ağından devam eder (`--iter` kadar ek iterasyon).
+  Zaman aşımı veya hata ile kesilen koşumların kısmi çözümü `runs/<vaka>/case` altına kaydedilir; buradan devam edilir.
+- `--init-from <vaka>`: başka bir vakanın son çözümü mapFields ile başlangıç alanı olur (kaba ağ -> ince ağ,
+  benzer hız). Yamalar uyuşmazsa `MAPFIELDS_SKIPPED` bilgisiyle standart başlangıca dönülür.
+
+### 3.4q Toplu vaka (CSV) ve dışa aktarım
+
+```bash
+cfd.bat batch docs/ornek_vakalar.csv --parallel auto
+```
+```bash
+cfd.bat export kanal_v3 --pdf --xlsx
+```
+```bash
+cfd.bat export --results
+```
+- CSV sütunları: `name, source` + CLI seçenek adları (`vel, flow_rate, dp, model, fluid, quality, turb, iter,
+  wall_t, solid, …`). Ayırıcı `;` veya `,`; `#` ile başlayan satırlar yorumdur. Satırlar paralel çözülür;
+  `runs/<ad>_batch.csv/.xlsx` toplu tablo ve kıyaslama raporu üretilir.
+- `export`: vaka raporu PDF (özet + grafik + kesit sayfaları) ve Excel (özet, ayarlar, ağızlar, uyarılar, geçmiş).
+  `--results`: tüm `results.csv` -> `runs/results.xlsx`. Arayüzde sonuç panosundaki düğmeler aynı işi yapar.
+
+### 3.4r Güven puanı ve model danışmanı
+
+Her sonuçta 0-100 **güven puanı** (Yüksek ≥ 75, Orta ≥ 50, Düşük) ve düşüş gerekçeleri yazılır: sağlık uyarıları,
+ağ kalitesi, aynı fizik sınıfının doğrulama paketinde geçip geçmediği, varsa `--mesh-study` GCI değeri.
+`[TAVSİYE]` satırları (model danışmanı) Re/Mach rejimi, türbülans modeli, yarı-2B, girdap kopması, y+, yakınsama,
+kavitasyon vb. için öneri verir; hiçbir ayarı kendiliğinden değiştirmez.
 
 ### 3.5 Hibrit optimizasyon
 
@@ -258,6 +393,26 @@ cfd.bat opt --script geometries/parametric_elbow.py --min 15,16 --max 60,24 --ve
   kalitede 7 vaka × 1 çekirdek; medium kalitede 3 vaka × 2 çekirdek; boş bellek yetmezse daha az vaka.
   `--parallel 4` sayıyı sabitler, `--parallel 1` sıralı çalışır. Yerel arama sıralıdır (tüm çekirdekler tek vakada).
   Canlı çıktıda her satırın başında vaka etiketi bulunur (`[e003] ...`).
+
+### 3.5b Amaç fonksiyonu, ters tasarım, Pareto ve hassasiyet
+
+```bash
+cfd.bat opt --script geometries/parametric_elbow.py --min 15,16 --max 60,24 --vel 2 --inlet-dir -x --outlet-dir +y --objective "q:max"
+```
+```bash
+cfd.bat opt --script geometries/parametric_elbow.py --min 15,16 --max 60,24 --dp 50 --inlet-dir -x --outlet-dir +y --objective "dp:target=1.0"
+```
+```bash
+cfd.bat opt --script geometries/parametric_elbow.py --min 15,16 --max 60,24 --vel 2 --inlet-dir -x --outlet-dir +y --objectives "dp:min,q:max"
+```
+```bash
+cfd.bat sens --script geometries/parametric_elbow.py --base 30,20 --delta 10 --names aci,yaricap --vel 2 --inlet-dir -x --outlet-dir +y
+```
+- `--objective`: `dp` (varsayılan iç), `cd` (varsayılan dış), `q`, `t_out`, `heat`, `torque`, `mach_max`,
+  `share:outlet_1` … ve `:min | :max | :target=değer` (ters tasarım: hedefe en yakın geometri).
+- `--objectives`: çok amaçlı; LHS ile tüm bütçe keşfedilir, baskın olmayan tasarımlar (Pareto cephesi) ve diz
+  noktası `runs/<seri>_pareto.html` raporunda.
+- `sens`: her parametre ±%delta ile çözülür; tornado grafiği ve duyarlılık sırası `runs/<seri>_tornado.html`.
 
 ### 3.6 Tarama ve kıyaslama
 
@@ -361,6 +516,8 @@ Tüm çıkışlar aynı ortam basıncına (p = 0) açılır. Farklı karşı bas
 | **ENERGY_BALANCE** | Duvar ısısı ile ṁ·cp·ΔT farkı %5'ten büyük | Yakınsama yetersiz; `--iter` artırın. |
 | **LAMINAR_RE** | `--turb laminar` iken iç akış Re > 2300 | `--turb kOmegaSST` kullanın. |
 | **BACKFLOW** | Bir çıkışta %0,5'ten fazla içeri akış | Çıkış kanalını uzatın; sonuç çıkış sınır şartından etkileniyor. |
+| **CAVITATION** | Su: en düşük mutlak basınç buhar basıncının altında veya pay < 0,2·p_op | `--p-op` yükseltin, köşeleri yuvarlatın, hızı düşürün. |
+| **CHT_BALANCE** | Eşlenik ısı: arayüzden geçen ısı katı kaynağından %5'ten fazla farklı | Katı henüz oturmadı: `--iter` artırın veya `--resume`. |
 | **YPLUS** | kOmegaSST: 5 < y⁺ < 30 veya y⁺ > 300; kEpsilon: y⁺ < 30 | Duvar sürtünmesi doğruluğu düşer. `fine` (katmanlı) deneyin. Göreli kıyasta tolere edilebilir. |
 
 Bilgi kodları:
@@ -405,6 +562,9 @@ FIX_HINT  : Geometri kapalı değil veya locationInMesh hacim dışında; CAD'i 
 | `TIMEOUT` | MESH/SOLVER | Sert süre sınırı | `--timeout` artırın veya `--quality fast` |
 | `BUSY` | LOCK | Başka analiz çalışıyor | Bekleyin, `--wait 600` verin veya arayüzden durdurun |
 | `INTERRUPTED` | ABORT | Kullanıcı durdurdu | Yeniden başlatın |
+| `BAD_OPTION` | PREFLIGHT | Çelişen seçenek (ör. kapalı hacimde `--vel`, `--solid` ile `--transient`) | REASON satırına göre düzeltin |
+| `POROUS_EMPTY`, `ROTOR_EMPTY`, `SOLID_EMPTY` | MESH | Bölge kutusu / silindir / cisim hiç hücre içermiyor | Koordinatları (model birimi) veya `--quality` kontrol edin |
+| `CHT_SPLIT` | MESH | Akışkan/katı arayüzü oluşmadı | Cismin kapalı katı olduğunu kontrol edin |
 
 Her başarısız koşumun logları `runs/<vaka>/logs/` altında, özeti `runs/<vaka>/error.json` içinde durur.
 `results.csv` dosyasına `FAILED` satırı düşer.

@@ -36,7 +36,9 @@ GASES = {
     "water": {"M": 18.02, "cp": 4182.0, "mu": 1.0e-3, "Pr": 7.0, "rho": 998.0, "c": 1480.0, "label": "su (sıvı)"},
 }
 MODELS = ("incompressible", "compressible", "highmach", "auto")
-BC_MODES = ("velocity", "flow_rate", "pressure", "fan")
+BC_MODES = ("velocity", "flow_rate", "pressure", "fan", "none")
+G0 = 9.80665
+BETA_WATER = 2.07e-4   # 1/K, 20 C (Boussinesq)
 MACH_COMPRESSIBLE, MACH_HIGH = 0.3, 0.7
 
 # debi birimleri -> (SI çarpanı, tür)
@@ -151,6 +153,11 @@ def inlet_area(meta: dict) -> float:
 def ref_velocity(meta: dict, cfg, rho: float | None = None) -> float:
     """Etkin hız [m/s]: Re, türbülans başlangıcı, Mach ve bekçi için. Debi -> Q/A_giriş, dP -> sqrt(2dP/rho)."""
     rho = rho if rho is not None else cfg.resolved_rho()
+    if cfg.bc == "none":
+        if getattr(cfg, "vof", "") and getattr(cfg, "gravity", ""):   # yerçekimi dalgası hız ölçeği sqrt(g L)
+            gv = parse_gravity(cfg.gravity)
+            return math.sqrt(math.sqrt(sum(c * c for c in gv)) * float(meta.get("dh_m") or 0.05))
+        return buoyancy_scale(meta, cfg)["u"] if getattr(cfg, "gravity", "") else 0.0
     if cfg.bc == "flow_rate" and cfg.flow_rate:
         a = inlet_area(meta)
         if a > 0:
@@ -166,8 +173,127 @@ def ref_velocity(meta: dict, cfg, rho: float | None = None) -> float:
     return float(cfg.vel or 0.0)
 
 
+def vapor_pressure(fluid: str, t_k: float) -> float | None:
+    """Buhar basıncı [Pa]. Su: Antoine (1-100 C, mmHg). Diğer akışkanlar için None."""
+    if fluid != "water":
+        return None
+    tc = min(max(t_k - 273.15, 1.0), 100.0)
+    return 10 ** (8.07131 - 1730.63 / (233.426 + tc)) * 133.322
+
+
+def parse_gravity(text) -> list[float] | None:
+    """'-z' -> (0 0 -9.80665); '0,0,-9.81' -> aynen [m/s2]."""
+    if text in (None, ""):
+        return None
+    t = str(text).strip().lower()
+    if t.lstrip("+-") in ("x", "y", "z"):
+        return [c * G0 for c in parse_vec(t)]
+    v = parse_vec(t)
+    if not any(v):
+        raise _bad("Yerçekimi vektörü sıfır olamaz.", "Örnek: --gravity -z  veya  --gravity 0,0,-9.81")
+    return v
+
+
+def parse_wall_t_map(text) -> dict[str, float]:
+    """'-x=310,+x=290' -> {'wall_mx': 310, 'wall_px': 290} (yön bazlı duvar sıcaklıkları [K])."""
+    if text in (None, ""):
+        return {}
+    out = {}
+    for part in str(text).replace(";", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            k, v = part.split("=", 1)
+            d = k.strip().lower()
+            sign = "m" if d.startswith("-") else "p"
+            ax = d.lstrip("+-")
+            if ax not in ("x", "y", "z"):
+                raise ValueError
+            out[f"wall_{sign}{ax}"] = float(v)
+        except ValueError:
+            raise _bad(f"Yön bazlı duvar sıcaklığı okunamadı: '{part}'.",
+                       "Örnek: --wall-t \"-x=310,+x=290\" (K; diğer duvarlar adyabatik)") from None
+    if any(v <= 0 for v in out.values()):
+        raise _bad("Duvar sıcaklıkları Kelvin cinsinden pozitif olmalı.", "Örnek: --wall-t \"-x=310,+x=290\"")
+    return out
+
+
+# eşlenik ısı (CHT) katı malzemeleri: k [W/m K], rho [kg/m3], cp [J/kg K]
+SOLIDS = {"aluminum": {"k": 202.4, "rho": 2719.0, "cp": 871.0, "label": "alüminyum"},
+          "copper": {"k": 387.6, "rho": 8933.0, "cp": 385.0, "label": "bakır"},
+          "steel": {"k": 16.2, "rho": 7900.0, "cp": 500.0, "label": "paslanmaz çelik"},
+          "plastic": {"k": 0.2, "rho": 1050.0, "cp": 1400.0, "label": "plastik (ABS)"}}
+SOLID_ALIASES = {"aluminium": "aluminum", "aluminyum": "aluminum", "alüminyum": "aluminum", "al": "aluminum",
+                 "bakir": "copper", "bakır": "copper", "cu": "copper", "celik": "steel", "çelik": "steel",
+                 "paslanmaz": "steel", "abs": "plastic", "plastik": "plastic"}
+
+
+def parse_solid(text) -> dict | None:
+    """--solid 'aluminum' | 'k=16,rho=7900,cp=500': cisim ısı ileten katı bölge (eşlenik ısı transferi)."""
+    if text in (None, ""):
+        return None
+    t = str(text).strip().lower()
+    name = SOLID_ALIASES.get(t, t)
+    if name in SOLIDS:
+        return {**SOLIDS[name], "name": name}
+    try:
+        kv = {k.strip(): float(v) for k, v in (x.split("=", 1) for x in t.replace(";", ",").split(",") if x.strip())}
+        d = {"k": kv["k"], "rho": kv.get("rho", 2700.0), "cp": kv.get("cp", 900.0)}
+        if min(d.values()) <= 0:
+            raise ValueError
+    except (ValueError, KeyError):
+        raise _bad(f"Geçersiz --solid: {text}",
+                   f"Malzeme adı ({', '.join(SOLIDS)}) veya \"k=16,rho=7900,cp=500\" verin.") from None
+    return {**d, "name": "custom", "label": f"özel (k={d['k']:g})"}
+
+
+VOF_PHASES = {"water": {"rho": 998.0, "nu": 1.0e-6}, "air": {"rho": 1.2, "nu": 1.5e-5}, "sigma": 0.07}
+
+
+def parse_vof(text, scale: float) -> dict | None:
+    """--vof 'box=x0,y0,z0,x1,y1,z1[;inlet=water|air]': başlangıçta sıvıyla dolu kutu (model birimi) + giriş fazı."""
+    if text in (None, ""):
+        return None
+    d = {}
+    for part in str(text).replace(" ", "").split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            d[k.lower()] = v.lower()
+    try:
+        box = [float(x) * scale for x in d["box"].split(",")] if "box" in d else None
+        if box is not None and (len(box) != 6 or any(box[i] >= box[i + 3] for i in range(3))):
+            raise ValueError
+        inlet = d.get("inlet", "water")
+        if inlet not in ("water", "air", "su", "hava"):
+            raise ValueError
+    except (KeyError, ValueError):
+        raise _bad(f"Geçersiz --vof: {text}",
+                   "Örnek: --vof \"box=-50,-50,-50,50,50,-10\" (başlangıç su bölgesi, mm) ve/veya \";inlet=water\"") from None
+    return {"box": box, "inlet": "water" if inlet in ("water", "su") else "air"}
+
+
+def buoyancy_scale(meta: dict, cfg) -> dict:
+    """Doğal taşınım ölçekleri: dT, beta, karakteristik boy, Rayleigh, hız ölçeği sqrt(g beta dT L)."""
+    g = gas_props(cfg)
+    temps = list(parse_wall_t_map(getattr(cfg, "wall_t_map", "")).values())
+    if cfg.wall_t is not None:
+        temps.append(cfg.wall_t)
+    temps.append(cfg.t_in)
+    dt = max(temps) - min(temps)
+    beta = BETA_WATER if g["liquid"] else 1.0 / max(cfg.t_in, 1.0)
+    gv = parse_gravity(getattr(cfg, "gravity", "")) or [0, 0, -G0]
+    gm = math.sqrt(sum(c * c for c in gv))
+    L = float(meta.get("dh_m") or meta.get("longest_edge_m") or 0.05)
+    alpha = g["nu"] / g["Pr"]
+    ra = gm * beta * dt * L ** 3 / (g["nu"] * alpha) if dt > 0 else 0.0
+    return {"dt": dt, "beta": beta, "L": L, "ra": ra, "u": math.sqrt(max(gm * beta * dt * L, 0.0)) or 1e-3,
+            "g": gm}
+
+
 def thermal_requested(cfg) -> bool:
-    return cfg.wall_t is not None or cfg.wall_q is not None
+    return cfg.wall_t is not None or cfg.wall_q is not None or bool(getattr(cfg, "wall_t_map", "")) \
+        or bool(getattr(cfg, "solid", ""))
 
 
 def resolve_model(cfg, meta: dict | None = None) -> tuple[str, list[str]]:
@@ -177,7 +303,10 @@ def resolve_model(cfg, meta: dict | None = None) -> tuple[str, list[str]]:
     g = gas_props(cfg)
     u = ref_velocity(meta or {}, cfg, g["rho"]) if meta else float(cfg.vel or 0.0)
     mach = u / g["c"] if g["c"] else 0.0
-    if model == "auto":
+    if model == "auto" and getattr(cfg, "gravity", ""):
+        model = "compressible"
+        notes.append("MODEL_AUTO: --gravity -> kaldırma kuvvetli sıkıştırılabilir çözücü")
+    elif model == "auto":
         if g["liquid"]:
             model = "compressible" if thermal_requested(cfg) else "incompressible"
         elif mach >= MACH_HIGH:
@@ -188,6 +317,10 @@ def resolve_model(cfg, meta: dict | None = None) -> tuple[str, list[str]]:
             model = "incompressible"
         notes.append(f"MODEL_AUTO: Ma ~ {mach:.2f}"
                      f"{', ısıl duvar koşulu' if thermal_requested(cfg) else ''} -> {model}")
+    elif model == "incompressible" and getattr(cfg, "gravity", ""):
+        model = "compressible"
+        notes.append("MODEL_AUTO: kaldırma kuvveti (--gravity) yoğunluk değişimi ve enerji denklemi gerektirir -> "
+                     "buoyantSimpleFoam/buoyantPimpleFoam (ideal gaz; sıvıda Boussinesq)")
     elif model == "incompressible" and thermal_requested(cfg):
         model = "compressible"
         notes.append("MODEL_AUTO: duvar ısıl koşulu enerji denklemi gerektirir -> compressible (ideal gaz/sıvı)")
@@ -198,9 +331,28 @@ def solver_profile(cfg, meta: dict | None = None) -> dict:
     """Çözücü uygulaması, şablon katmanları ve yan özellikler."""
     model, notes = resolve_model(cfg, meta)
     g = gas_props(cfg)
-    transient = bool(cfg.transient) or model == "highmach"
     rotating = bool(cfg.rot_rpm)
-    if model == "highmach":
+    ami = rotating and getattr(cfg, "rot_mode", "mrf") == "ami"
+    transient = bool(cfg.transient) or model == "highmach" or ami
+    if ami and not cfg.transient:
+        notes.append("AMI_TRANSIENT: kayan ağ (AMI) zamana bağlı çözüm gerektirir -> pimpleFoam/rhoPimpleFoam")
+    vof = bool(getattr(cfg, "vof", ""))
+    if vof and model == "compressible" and any("kaldırma" in n for n in notes):
+        model = "incompressible"   # VOF kendi yoğunluk alanını taşır (iki sabit yoğunluklu faz)
+        notes = [n for n in notes if "kaldırma" not in n]
+    cht = bool(getattr(cfg, "solid", ""))
+    buoyant = (bool(getattr(cfg, "gravity", "")) or cht) and model == "compressible" and not vof
+    if cht and model == "compressible":
+        app, overlays = "chtMultiRegionSimpleFoam", ["compressible", "buoyant", "buoyantSimpleFoam"]
+        notes.append("CHT: cisim ısı ileten katı bölge -> chtMultiRegionSimpleFoam (akışkan + katı, eşlenik sıcaklık)")
+    elif vof:
+        transient = True
+        app, overlays = "interFoam", ["interFoam"]
+        notes.append("VOF: iki fazlı (su/hava) arayüz yakalama -> interFoam (zamana bağlı)")
+    elif buoyant:
+        app = "buoyantPimpleFoam" if transient else "buoyantSimpleFoam"
+        overlays = ["compressible", "buoyant", app]
+    elif model == "highmach":
         app, overlays = "rhoCentralFoam", ["compressible", "rhoCentralFoam"]
     elif model == "compressible":
         app = "rhoPimpleFoam" if transient else "rhoSimpleFoam"
@@ -211,16 +363,80 @@ def solver_profile(cfg, meta: dict | None = None) -> dict:
     u = ref_velocity(meta or {}, cfg, g["rho"]) if meta else float(cfg.vel or 0.0)
     return {"model": model, "app": app, "overlays": overlays, "compressible": model != "incompressible",
             "transient": transient, "highmach": model == "highmach", "rotating": rotating, "gas": g,
+            "buoyant": buoyant, "ami": ami, "vof": vof, "cht": cht and model == "compressible",
             "u_ref": u, "mach": u / g["c"] if g["c"] else 0.0, "notes": notes,
-            "potential": model == "incompressible" and not transient and cfg.bc not in ("pressure", "fan")}
+            "potential": model == "incompressible" and not transient and cfg.bc not in ("pressure", "fan", "none")
+            and not vof}
 
 
 def validate_options(cfg, meta: dict, prof: dict) -> None:
     """Birbiriyle çelişen seçenekleri erken (ağdan önce) reddeder."""
+    if cfg.flow == "closed":
+        if cfg.bc != "none":
+            raise _bad("Kapalı hacimde giriş/çıkış yoktur; hız/debi/basınç verilemez.",
+                       "Akış kaldırma kuvvetiyle oluşur: --gravity -z ve --wall-t \"-x=310,+x=290\" verin.")
+        if not getattr(cfg, "gravity", ""):
+            raise _bad("Kapalı hacimde akış yalnızca kaldırma kuvvetiyle (veya VOF serbest yüzeyle) oluşur.",
+                       "--gravity -z (yerçekimi yönü) ve sıcak/soğuk duvarları (--wall-t \"-x=310,+x=290\") verin.")
+    elif cfg.bc == "none":
+        raise _bad("Sınır koşulu eksik.", "--vel 2 | --flow-rate 12lpm | --dp 250 verin (kapalı hacim: --flow closed).")
+    if getattr(cfg, "vof", ""):
+        parse_vof(cfg.vof, cfg.scale)
+        if not getattr(cfg, "gravity", ""):
+            raise _bad("VOF (iki fazlı) yerçekimi ister.", "--gravity -z ekleyin.")
+        if prof["highmach"] or cfg.model == "compressible" or prof["rotating"] or cfg.flow == "external":
+            raise _bad("VOF yalnızca iç akış / kapalı hacimde, sıkıştırılamaz ve dönen bölgesiz kullanılabilir.",
+                       "--model incompressible, --flow internal|closed seçin; --rpm kaldırın.")
+        if cfg.bc in ("fan", "pressure"):
+            raise _bad("VOF ile fan / basınç girişi desteklenmez.", "--vel veya --flow-rate kullanın.")
+    if getattr(cfg, "solid", ""):
+        parse_solid(cfg.solid)
+        if cfg.flow != "external":
+            raise _bad("Eşlenik ısı (--solid) şu an dış akışta cismin kendisi için desteklenir.",
+                       "--flow external: cisim (STEP) katı bölge olur, tünel havası akışkan bölgedir.")
+        if prof["transient"] or prof["highmach"] or prof["rotating"] or cfg.porous or getattr(cfg, "vof", "") \
+                or getattr(cfg, "gravity", ""):
+            raise _bad("--solid kararlı, dönen/gözenekli/VOF/kaldırma bölgesiz çözümde kullanılabilir.",
+                       "--transient, --rpm, --porous, --vof, --gravity seçeneklerini kaldırın.")
+        if not prof.get("cht"):
+            raise _bad("--solid enerji denklemi ister.", "--model auto veya compressible kullanın.")
+        if cfg.wall_t is not None or cfg.wall_q is not None or getattr(cfg, "resume", False) \
+                or getattr(cfg, "init_from", ""):
+            raise _bad("--solid ile --wall-t/--wall-q, --resume, --init-from birlikte kullanılamaz.",
+                       "Cisim sıcaklığı katı içindeki ısı kaynağından (--solid-q W) hesaplanır.")
+        if float(getattr(cfg, "solid_q", 0.0) or 0.0) < 0:
+            raise _bad("--solid-q negatif olamaz.", "Örnek: --solid-q 5 (W, katıda üretilen toplam ısı)")
+    elif float(getattr(cfg, "solid_q", 0.0) or 0.0):
+        raise _bad("--solid-q yalnızca --solid ile kullanılır.", "Örnek: --solid aluminum --solid-q 5")
+    if getattr(cfg, "rot_mode", "mrf") not in ("mrf", "ami"):
+        raise _bad(f"Geçersiz --rot-mode: {cfg.rot_mode}", "mrf (dönen çerçeve, kararlı) veya ami (kayan ağ) verin.")
+    if prof.get("ami") and prof.get("buoyant"):
+        raise _bad("Kayan ağ (AMI) kaldırma kuvvetli çözücüyle birlikte desteklenmez.", "--rot-mode mrf kullanın.")
+    if getattr(cfg, "gravity", ""):
+        parse_gravity(cfg.gravity)
+        if getattr(cfg, "solid", ""):
+            raise _bad("--solid ile --gravity birlikte desteklenmez.", "--gravity'yi kaldırın.")
+        if prof["highmach"]:
+            raise _bad("Kaldırma kuvveti yüksek Mach çözücüsüyle kullanılamaz.", "--model compressible seçin.")
+        if cfg.bc == "fan":
+            raise _bad("Kaldırma kuvvetli çözücüde fan eğrisi desteklenmez.", "--vel veya --flow-rate kullanın.")
+        if cfg.flow == "external":
+            raise _bad("Kaldırma kuvveti dış akış tünelinde desteklenmez.",
+                       "Cismi bir kapalı hacim (oda/kutu) STEP'inin içine koyup --flow closed kullanın.")
+    wmap = parse_wall_t_map(getattr(cfg, "wall_t_map", ""))
+    if wmap:
+        if cfg.wall_t is not None or cfg.wall_q is not None:
+            raise _bad("Yön bazlı --wall-t ile tek değerli --wall-t / --wall-q birlikte verilemez.",
+                       "Yönsüz duvarlar adyabatik kalır.")
+        have = [p for p in meta.get("patches", []) if p.startswith("wall")]
+        miss = [k for k in wmap if k not in have]
+        if miss and have:
+            raise _bad(f"Bu yönlerde düzlemsel duvar yok: {', '.join(miss)}.",
+                       f"Mevcut duvar yamaları: {', '.join(have)} (wall_px = +x yönündeki düz duvar).")
     if cfg.flow == "external" and cfg.bc != "velocity":
         raise _bad("Dış akışta yalnızca serbest akış hızı (--vel / --mach) verilebilir.",
                    "--flow-rate / --dp iç akış (kanal, boru, manifold) içindir.")
-    if cfg.bc == "velocity" and not (cfg.vel and cfg.vel > 0):
+    if cfg.bc == "velocity" and cfg.flow != "closed" and not (cfg.vel and cfg.vel > 0):
         raise _bad("Hız (--vel) veya --mach, --flow-rate, --dp verilmeli.", "Örnek: --vel 2 veya --flow-rate 12lpm")
     if cfg.bc == "pressure" and not cfg.dp:
         raise _bad("--dp sıfır olamaz.", "Örnek: --dp 250 (Pa, giriş toplam basıncı - çıkış basıncı)")
@@ -535,6 +751,9 @@ def boundary_values(meta: dict, cfg, prof: dict, u_vec: list[float], plan: dict 
     else:
         t_wall = _ent("type            zeroGradient;")
 
+    for nm, tw in parse_wall_t_map(getattr(cfg, "wall_t_map", "")).items():
+        t_patch.append(_patch(nm, "type            fixedValue;", f"value           uniform {tw:.9g};"))
+
     if comp:
         p_dims, p_init = "[1 -1 -2 0 0 0 0]", f"{pk(p_out if not ext else 0.0):.9g}"
         if hm and not ext and cfg.bc == "pressure":
@@ -543,7 +762,32 @@ def boundary_values(meta: dict, cfg, prof: dict, u_vec: list[float], plan: dict 
             p_init = f"{pk(float(cfg.dp)):.9g}"
     else:
         p_dims, p_init = "[0 2 -2 0 0 0 0]", "0"
+    buoy = {}
+    if prof.get("buoyant"):
+        gv = parse_gravity(cfg.gravity) or [0.0, 0.0, 0.0]   # CHT kaldırmasız: g = 0
+        prgh_in = _ent("type            fixedFluxPressure;", f"value           uniform {p_init};")
+        if cfg.bc == "pressure":
+            prgh_in = _ent("type            prghTotalPressure;", f"p0              uniform {pk(float(cfg.dp)):.9g};",
+                           f"value           uniform {pk(float(cfg.dp)):.9g};")
+        prgh_out = _ent("type            prghPressure;", f"p               uniform {pk(p_out):.9g};",
+                        f"value           uniform {pk(p_out):.9g};")
+        prgh_patch = [_patch(nm, "type            prghPressure;", f"p               uniform {pk(v):.9g};",
+                             f"value           uniform {pk(v):.9g};") for nm, v in outs.items() if nm != "*"]
+        loc = (plan or {}).get("location_in_mesh") or meta.get("location_in_mesh") or [0, 0, 0]
+        buoy = {"GRAVITY": vec(gv), "PRGH_INLET_BC": prgh_in, "PRGH_OUTLET_BC": prgh_out,
+                "PRGH_PATCH_BC": "\n".join(prgh_patch), "PREF_POINT": vec(loc), "P_OP": f"{p_op:.9g}"}
+    if prof.get("vof"):
+        vf = parse_vof(cfg.vof, cfg.scale)
+        loc = (plan or {}).get("location_in_mesh") or meta.get("location_in_mesh") or [0, 0, 0]
+        bb = vf["box"] or [-1e9, -1e9, -1e9, -1e9, -1e9, -1e9]   # kutu yoksa başlangıçta sıvı yok
+        ph = VOF_PHASES
+        buoy = {"GRAVITY": vec(parse_gravity(cfg.gravity)), "PREF_POINT": vec(loc),
+                "VOF_RHO_L": f"{ph['water']['rho']:.6g}", "VOF_NU_L": f"{ph['water']['nu']:.6g}",
+                "VOF_RHO_G": f"{ph['air']['rho']:.6g}", "VOF_NU_G": f"{ph['air']['nu']:.6g}",
+                "VOF_SIGMA": f"{ph['sigma']:.6g}", "VOF_ALPHA_IN": "1" if vf["inlet"] == "water" else "0",
+                "VOF_P_OUT": f"{p_out:.9g}", "VOF_MIN": vec(bb[:3]), "VOF_MAX": vec(bb[3:])}
     vals = {
+        **buoy,
         "U_INLET_BC": u_in, "U_OUTLET_BC": u_out, "U_WALL": "slip" if inviscid else "noSlip",
         "U_PATCH_BC": "\n".join(u_patch), "P_DIMS": p_dims, "P_INIT": p_init,
         "P_INLET_BC": p_in, "P_OUTLET_BC": p_out_bc, "P_PATCH_BC": "\n".join(p_patch),
@@ -557,11 +801,14 @@ def boundary_values(meta: dict, cfg, prof: dict, u_vec: list[float], plan: dict 
         liquid = g["liquid"]
         vals.update({
             "GAS_LABEL": g["label"], "THERMO_TYPE": "hePsiThermo" if hm else "heRhoThermo",
-            "EOS": "rhoConst" if liquid else "perfectGas",
+            "EOS": ("Boussinesq" if prof.get("buoyant") else "rhoConst") if liquid else "perfectGas",
             "ENERGY": "sensibleInternalEnergy" if hm else "sensibleEnthalpy",
             "MOL_WEIGHT": f"{g['M']:.6g}", "CP": f"{g['cp']:.6g}", "MU": "0" if inviscid else f"{g['mu']:.6g}",
             "PR": f"{g['Pr']:.6g}",
-            "EOS_DICT": f"    equationOfState\n    {{\n        rho             {g['rho']:.6g};\n    }}" if liquid else "",
+            "EOS_DICT": (f"    equationOfState\n    {{\n        rho0            {g['rho']:.6g};\n"
+                         f"        T0              {cfg.t_in:.6g};\n        beta            {BETA_WATER:.6g};\n    }}"
+                         if prof.get("buoyant") else
+                         f"    equationOfState\n    {{\n        rho             {g['rho']:.6g};\n    }}") if liquid else "",
         })
     return vals
 
@@ -577,6 +824,10 @@ def function_object_values(cfg, prof: dict, rho_report: float) -> dict:
         prho = f"        rho             rhoInf;\n        rhoInf          {rho_report:.9g};"
         frho = prho
         pref = "0"
+    if prof.get("vof"):   # interFoam: p [Pa], yoğunluk alanı 'rho'
+        prho = "        rho             rho;"
+        frho = f"        rho             rho;\n        rhoInf          {VOF_PHASES['water']['rho']:.9g};"
+        pref = "0"
     return {"PRESSURE_RHO": prho, "FORCE_RHO": frho, "P_REF": pref,
             "MINMAX_FIELDS": "U p T" if comp else "U p", "PATCH_EXTRA_FIELDS": " T" if comp else ""}
 
@@ -586,12 +837,21 @@ def time_values(meta: dict, cfg, prof: dict, plan: dict) -> dict:
     if not prof["transient"]:
         it = int(cfg.iters)
         return {"END_TIME": it, "DELTA_T": 1, "TIME_CONTROLS": "", "WRITE_CONTROL": "timeStep",
-                "WRITE_INTERVAL": max(it // 5, 1),  # ara kayıt: zaman aşımında --resume ile devam "DDT_SCHEME": "steadyState", "N_OUTER": 1,
+                "WRITE_INTERVAL": max(it // 5, 1),  # ara kayıt: zaman aşımında --resume ile devam
+                "DDT_SCHEME": "steadyState", "N_OUTER": 1,
                 "end_time": float(it), "dt": 1.0}
     u = max(prof["u_ref"], 1e-6)
     c = prof["gas"]["c"] if prof["highmach"] else 0.0
     dmin = plan["d0"] / 2 ** plan["lmax"]
-    max_co = cfg.max_co if cfg.max_co else (0.2 if prof["highmach"] else 0.9)
+    max_co = cfg.max_co if cfg.max_co else (0.2 if prof["highmach"] else
+                                            0.5 if (prof.get("vof") or prof.get("ami")) else 0.9)
+    u_dt = u   # zaman adımı hız ölçeği: dönen bölgede rotor çevre hızı (AMI ağ hareketi Courant'ı belirler)
+    if prof.get("rotating"):
+        try:
+            rv = rotor_values(meta, cfg, plan)
+            u_dt = max(u, abs(rv["omega"]) * rv["radius"])
+        except (KeyError, ValueError, TypeError, ZeroDivisionError):
+            pass
     end = cfg.end_time
     if not end:
         if cfg.flow == "external":
@@ -602,10 +862,17 @@ def time_values(meta: dict, cfg, prof: dict, plan: dict) -> dict:
             else:
                 end = 100.0 * lref / u     # ~15 girdap kopma periyodu (St ~ 0.2)
         else:
-            q = u * max(inlet_area(meta), 1e-12)
+            q = u * inlet_area(meta)
+            if q <= 0:   # kapalı hacim: ~20 karakteristik süre (L / U)
+                q = max(meta["volume_m3"] / (20.0 * float(meta.get("dh_m") or 0.05) / u), 1e-30)
             end = (5.0 if not prof["highmach"] else 3.0) * meta["volume_m3"] / q
-    dt0 = 0.25 * max_co * dmin / (u + c)
-    lines = ["adjustTimeStep  yes;", f"maxCo           {max_co:.6g};", f"maxDeltaT       {end / 50:.6g};"]
+    dt0 = 0.25 * max_co * dmin / (u_dt + c)
+    max_dt = end / 50
+    if prof.get("ami"):   # ağ adım başına en fazla ~1 hücre dönmeli (kendi Courant'ı adjustTimeStep'e girmez)
+        max_dt = min(max_dt, max_co * dmin / max(u_dt, 1e-12))
+    lines = ["adjustTimeStep  yes;", f"maxCo           {max_co:.6g};", f"maxDeltaT       {max_dt:.6g};"]
+    if prof.get("vof"):
+        lines.append(f"maxAlphaCo      {max_co:.6g};")
     return {"END_TIME": f"{end:.6g}", "DELTA_T": f"{dt0:.6g}", "TIME_CONTROLS": "\n".join(lines) + "\n",
             "WRITE_CONTROL": "adjustable", "WRITE_INTERVAL": f"{end / 10:.6g}",
             "DDT_SCHEME": "backward", "N_OUTER": 3 if max_co > 1.0 else 1, "end_time": end, "dt": dt0,
@@ -652,6 +919,12 @@ def rotor_values(meta: dict, cfg, plan: dict) -> dict:
 
 
 def model_label(prof: dict) -> str:
+    if prof.get("vof"):
+        return "iki fazlı VOF (su/hava)"
+    if prof.get("cht"):
+        return "eşlenik ısı transferi (akışkan + katı)"
+    if prof.get("buoyant"):
+        return "kaldırma kuvvetli (doğal taşınım)"
     return {"incompressible": "sıkıştırılamaz", "compressible": "sıkıştırılabilir (ideal gaz)",
             "highmach": "yüksek Mach (yoğunluk tabanlı)"}.get(prof["model"], prof["model"])
 
@@ -664,6 +937,8 @@ def bc_label(cfg) -> str:
         txt = f"dP {cfg.dp:g} Pa ({'toplam' if cfg.dp_type != 'static' else 'statik'})"
     elif cfg.bc == "fan":
         txt = f"fan eğrisi {cfg.fan_curve} (L/dk:Pa)"
+    elif cfg.bc == "none":
+        txt = "kapalı hacim (doğal taşınım)"
     else:
         txt = f"U {cfg.vel:g} m/s"
     if getattr(cfg, "inlet_table", ""):

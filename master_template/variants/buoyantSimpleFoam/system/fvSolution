@@ -1,0 +1,67 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| CFD_ENGINE master_template - OpenFOAM ESI v2406                            |
+| setup_tool.py uretir; yer tutucu alanlari core/cfd.py doldurur           |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    location    "system";
+    object      fvSolution;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+solvers
+{
+    p_rgh
+    {
+        // kapalı hacimde sistem tekil (referans noktası): GAMG + GaussSeidel, iterasyon sınırlı
+        solver          GAMG;
+        smoother        GaussSeidel;
+        tolerance       1e-7;
+        relTol          0.01;
+        maxIter         200;
+    }
+
+    "(U|h|e|k|omega|epsilon)"
+    {
+        solver          PBiCGStab;
+        preconditioner  DILU;
+        tolerance       1e-9;
+        relTol          0.1;
+    }
+}
+
+SIMPLE
+{
+    momentumPredictor no;
+    nNonOrthogonalCorrectors 0;
+    pRefPoint       {{PREF_POINT}};
+    pRefValue       {{P_OP}};
+
+    residualControl
+    {
+        p_rgh           {{RESIDUAL_P}};
+        U               {{RESIDUAL_U}};
+        h               1e-6;
+        "(k|omega|epsilon)" {{RESIDUAL_U}};
+    }
+}
+
+relaxationFactors
+{
+    fields
+    {
+        rho             1.0;
+        p_rgh           0.7;
+    }
+    equations
+    {
+        U               0.3;
+        h               0.3;
+        "(k|omega|epsilon)" 0.7;
+    }
+}
+
+// ************************************************************************* //

@@ -16,8 +16,17 @@ Her satır: CFD değeri, referans, sapma % ve tolerans; |sapma| <= tolerans -> P
 | cone_mach2 | tam | 15° yarı açılı koni, Mach 2, highmach, inviscid | Taylor-Maccoll ODE (şok 33.9°, yüzey Ma 1.71) | %5 |
 | cylinder_re100 | tam | D10 silindir Re 100, quasi-2D, transient, laminer | Williamson (1989) St = 0.165; Henderson (1995) Cd = 1.33 | %10 / %15 |
 | rotating_sphere | tam | D50 küre, ν = 1e-3, z ekseni etrafında MRF ile döner (Re_dönme 0.1) | Stokes torku T = 8πμR³Ω | %8 |
+| porous_plug | hızlı | laminer boru + Darcy-Forchheimer tapa (`--porous`) | Shah ΔP + d·μ·U·L + f·½ρU²·L | %10 |
+| fan_curve | hızlı | laminer boru, `--fan-curve` | fan eğrisi ile boru direnci kesişimi (çalışma noktası) | %5 |
+| inlet_ramp | hızlı | `--inlet-table rampa:0.1`, transient | rampa ortasında yarım, sonra tam debi | %1 |
+| pipe_rough | tam | D20 boru 15 m/s, ks = 0.2 mm, kEpsilon | Colebrook (pürüzlü) | %15 |
+| nozzle_ma2 | tam | Ae/At = 2 yakınsak-ıraksak lüle, highmach, inviscid | izantropik çıkış Ma 2.2 ve kısılmış debi | %5 |
+| cavity_ra1e5 | tam | 50 mm kübik kavite, `--flow closed`, Ra 1e5, laminer | Tric (2000) Nu = 4.337; Nu_soğuk = Nu_sıcak | %10 / %3 |
+| vof_hydrostatic | tam | 50 mm kutu, alt yarı su, `--vof`, 0.2 s | ΔP_alt-üst = g(ρ_su h + ρ_hava (L-h)); sıvı hacmi sabit | %2 / %0.5 |
+| rotating_sphere_ami | tam | dönen küre, `--rot-mode ami` (kayan ağ), transient | Stokes torku | %8 |
+| cht_sphere | tam | D50 alüminyum küre, 0.25 W iç ısı, Re 100 hava, `--solid` | arayüz ısısı = kaynak; Whitaker (1972) Nu | %3 / %15 |
 
-## Son koşum (medium kalite, 4 çekirdek, 14/14 PASS)
+## Son koşum (medium kalite, 4 çekirdek, tümü PASS)
 | ölçüt | sapma |
 |-------|-------|
 | laminer boru ΔP / debi BC / çıkış p / P0 / dP debisi | +4.56% / 0.00% / 0.00% / +0.01% / -1.70% |
@@ -26,6 +35,12 @@ Her satır: CFD değeri, referans, sapma % ve tolerans; |sapma| <= tolerans -> P
 | Mach 2 koni p_c/p∞ | +0.51% |
 | silindir Re 100 St / Cd | +1.82% / +10.2% (yarı-2B tünel blokajı) |
 | dönen küre torku (MRF) | -3.37% |
+| gözenekli tapa / fan çalışma noktası / rampa giriş | +3.54% / -0.58% / 0.00% |
+| pürüzlü boru (kEpsilon) / lüle çıkış Ma, debi | -8.60% / -1.74%, -0.79% |
+| kavite Nu / enerji dengesi | -0.46% / +0.03% |
+| VOF hidrostatik ΔP / sıvı hacmi | -0.01% / 0.00% |
+| dönen küre torku (AMI kayan ağ) | -4.08% |
+| CHT arayüz ısısı / küre Nu (Whitaker) | 0.00% / +5.14% |
 
 ## Yorum
 - Hızlı paket (~3 dk) sınır koşullarının ve enerji denkleminin doğru kurulduğunu kanıtlar; her kurulumdan sonra
@@ -38,5 +53,5 @@ Her satır: CFD değeri, referans, sapma % ve tolerans; |sapma| <= tolerans -> P
 - Kendi probleminiz için güven aralığı: doğrulanmış vakaya en yakın fizik + `--mesh-study` GCI değeri.
 
 ## Kapsam dışı (bilinçli)
-Çok fazlı akış, yanma, radyasyon, katı içi ısı iletimi (CHT), hareketli/deforme ağ (dönen parça yalnızca MRF —
-donmuş rotor, kararlı ortalama), LES/DES. Bu durumlarda sonuçlar yalnızca eğilim gösterir.
+Yanma, radyasyon, faz değişimli kavitasyon (yalnızca gösterge), CHT'de katı-katı temas ve iç akış katı bölgeleri,
+LES/DES. Bu durumlarda sonuçlar yalnızca eğilim gösterir.

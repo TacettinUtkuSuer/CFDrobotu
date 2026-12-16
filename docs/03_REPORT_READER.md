@@ -4,7 +4,7 @@
 `timestamp, run_hash, case_name, flow_type, param_value, fluid, quality, turb_model, velocity_ms,
 delta_p_total_pa, delta_p_static_pa, cd, fd_n, u_max_ms, flow_lpm, mass_err_pct, reynolds, y_plus_avg,
 outlet_splits, mesh_cells, warnings, status, model, bc, mass_flow_kgs, t_out_k, heat_w, mach_max, strouhal,
-cl_rms, torque_nm, shaft_power_w`
+cl_rms, torque_nm, shaft_power_w, confidence`
 - `delta_p_total_pa`: ANA METRIK. Kütle ağırlıklı toplam basınç kaybı (giriş P0 - çıkış P0). Daima >= 0 olmalı.
 - `delta_p_static_pa`: yardımcı. Difüzörde negatif olabilir (basınç geri kazanımı) — bu kayıp değildir.
 - `outlet_splits`: `outlet_1:49.8%;outlet_2:50.2%` — toplam debideki paylar. Çıkışlar varsayılan olarak aynı ortam basıncına (p=0) açılır (`--outlet-p` ile değişir).
@@ -17,6 +17,11 @@ cl_rms, torque_nm, shaft_power_w`
   akışkana verilen güç / pompa-fan, negatif = akışkan rotoru döndürür / türbin).
 - Sıkıştırılabilirde tüm basınçlar gösterge (p - p_op) Pa'dır; debi (`flow_lpm`) çıkış koşullarında hacimseldir.
 - Zamana bağlı koşumda değerler son yarının zaman ortalamasıdır (highmach: son %10).
+- `confidence`: 0-100 güven puanı (uyarı, ağ kalitesi, doğrulama, GCI cezaları; Yüksek >= 75, Orta >= 50).
+- summary.json ek metrikleri: kapalı hacim `nusselt`, `nusselt_cold`, `wall_heat_w`, `wall_p_avg_pa`; CHT
+  `solid_t_max_k`, `solid_t_avg_k`, `solid_surface_t_k`, `heat_interface_w`, `nusselt_body`, `h_body_w_m2k`;
+  VOF `liquid_volume_m3`, `liquid_volume_change_pct`; su `p_min_abs_pa`, `p_vapor_pa`, `cavitation_sigma`;
+  fan eğrisinde çalışma noktası = (`flow_lpm`, `delta_p_total_pa`); `advice` ([TAVSİYE] satırları).
 
 ## Sağlık uyarıları
 | kod | anlamı | ne yapmalı |
@@ -30,6 +35,8 @@ cl_rms, torque_nm, shaft_power_w`
 | END_TIME | zaman aşımı, bitiş zamanına ulaşılmadı (sonuç kısmi) | `--timeout` artır, `--quality fast` |
 | ENERGY_BALANCE | duvar ısısı ile ṁ·cp·ΔT farkı > %5 | yakınsama yetersiz; `--iter` artır |
 | LAMINAR_RE | `--turb laminar` ama iç akış Re > 2300 | `--turb kOmegaSST` |
+| CAVITATION | su: p_min mutlak < buhar basıncı (veya pay < 0.2 p_op) | `--p-op` artır, köşeleri yumuşat, hızı düşür |
+| CHT_BALANCE | arayüz ısısı katı kaynağından > %5 farklı | `--iter` artır / `--resume` |
 
 Bilgi notları: `MODEL_AUTO` (auto modelin seçimi ve gerekçesi), `QUASI_2D` (açıklık ekseni ve kalınlığı),
 `ROTOR_NO_WALL` (dönen bölgede duvar yok, tork yok).

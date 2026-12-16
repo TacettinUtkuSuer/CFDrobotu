@@ -81,8 +81,9 @@ def add_physics_args(p: argparse.ArgumentParser, quality_default: str) -> None:
     x.add_argument("--porous", default="",
                    help="Gözenekli bölge: 'box=x0,y0,z0,x1,y1,z1;d=1e7;f=100' veya 'box=...;dp=50@1,180@2;len=20;dir=x' "
                         "(box/len mm, dp Pa @ yüzey hızı m/s)")
-    p.add_argument("--flow", choices=["internal", "external"], default="internal",
-                   help="internal: STEP akışkan hacmidir | external: STEP katı cisimdir (rüzgâr tüneli)")
+    p.add_argument("--flow", choices=["internal", "external", "closed"], default="internal",
+                   help="internal: STEP akışkan hacmidir | external: STEP katı cisimdir (rüzgâr tüneli) | "
+                        "closed: kapalı hacim (giriş/çıkış yok; doğal taşınım, --gravity ile)")
     p.add_argument("--flow-dir", default="+x", help="Dış akış yönü (+x,-x,+y,-y,+z,-z)")
     p.add_argument("--fluid", choices=list(PH.GASES), default="air",
                    help="Akışkan: air, water (sıvı) veya gaz ön ayarı (n2, o2, co2, he, h2, ch4, ar)")
@@ -118,12 +119,23 @@ def add_physics_args(p: argparse.ArgumentParser, quality_default: str) -> None:
                         "rhoPimpleFoam) | highmach (rhoCentralFoam, transonik/süpersonik) | auto (Mach'a göre)")
     g.add_argument("--t-in", type=float, default=293.15, help="Giriş / serbest akış sıcaklığı [K]")
     g.add_argument("--p-op", type=float, default=101325.0, help="Çalışma (çıkış / serbest akış) mutlak basıncı [Pa]")
-    g.add_argument("--wall-t", type=float, help="Duvar sıcaklığı [K] (enerji denklemi; varsayılan adyabatik)")
+    g.add_argument("--wall-t", help="Duvar sıcaklığı [K]: 350 (tüm duvarlar) veya yön bazlı \"-x=310,+x=290\" "
+                                    "(düz duvarlar; diğerleri adyabatik)")
+    g.add_argument("--gravity", default="",
+                   help="Kaldırma kuvveti / doğal taşınım: yerçekimi yönü -z (9.81 m/s2) veya 0,0,-9.81 "
+                        "(buoyantSimpleFoam / buoyantPimpleFoam; sıvıda Boussinesq)")
     g.add_argument("--wall-q", type=float, help="Duvar ısı akısı [W/m2] (pozitif: akışkana ısı)")
     g.add_argument("--gas-mw", type=float, help="Özel gaz: mol kütlesi [kg/kmol]")
     g.add_argument("--gas-cp", type=float, help="Özel gaz: cp [J/kgK]")
     g.add_argument("--gas-mu", type=float, help="Özel gaz: dinamik viskozite [Pa s]")
     g.add_argument("--gas-pr", type=float, help="Özel gaz: Prandtl sayısı")
+    g.add_argument("--solid", default="",
+                   help="Eşlenik ısı (CHT, dış akış): cisim ısı ileten katı bölge olur. Malzeme: aluminum|copper|steel|"
+                        "plastic veya \"k=16,rho=7900,cp=500\"")
+    g.add_argument("--solid-q", type=float, default=0.0, help="Katıda üretilen toplam ısı [W] (--solid ile)")
+    g.add_argument("--vof", default="",
+                   help="İki fazlı su/hava (interFoam, --gravity gerekir): başlangıç su kutusu "
+                        "\"box=x0,y0,z0,x1,y1,z1\" (mm) ve/veya \";inlet=water|air\" (giriş fazı)")
     g = p.add_argument_group("zamana bağlı")
     g.add_argument("--transient", action="store_true", help="Zamana bağlı çözüm (pimpleFoam / rhoPimpleFoam)")
     g.add_argument("--end-time", type=float, help="Benzetim süresi [s] (varsayılan: dış akış 100 Lref/U, iç akış 5 geçiş)")
@@ -134,6 +146,9 @@ def add_physics_args(p: argparse.ArgumentParser, quality_default: str) -> None:
     g.add_argument("--rot-origin", help="Eksen üzerindeki nokta [model birimi] (varsayılan: sınır kutusu merkezi)")
     g.add_argument("--rot-radius", type=float, help="Dönen bölge yarıçapı [model birimi] (varsayılan: parçayı kapsar)")
     g.add_argument("--rot-length", type=float, help="Dönen bölge boyu [model birimi]")
+    g.add_argument("--rot-mode", choices=["mrf", "ami"], default="mrf",
+                   help="mrf: dönen referans çerçevesi (kararlı, hızlı) | ami: kayan ağ (gerçek dönme, zamana bağlı; "
+                        "rotor-stator etkileşimi, darbeli yükler)")
     p.add_argument("--quasi-2d", action="store_true",
                    help="Dış akış, yarı-2B: tünel en uzun dik eksende cismin içinde biter (silindir/kanat kesiti)")
 
@@ -141,6 +156,8 @@ def add_physics_args(p: argparse.ArgumentParser, quality_default: str) -> None:
 def bc_fields(a) -> dict:
     """--vel / --mach / --flow-rate / --dp -> RunConfig sınır koşulu alanları (tek seçim)."""
     given = [k for k in ("vel", "mach", "flow_rate", "dp", "fan_curve") if getattr(a, k, None) not in (None, "")]
+    if getattr(a, "flow", "") == "closed" and not given:
+        return {"bc": "none", "vel": None}
     if len(given) > 1:
         raise CFDError("PREFLIGHT", "Birden fazla sınır koşulu verildi: " + ", ".join("--" + g.replace("_", "-")
                        for g in given), code="BAD_OPTION", hint="--vel, --mach, --flow-rate, --dp veya --fan-curve'den yalnızca birini verin.")
@@ -173,14 +190,28 @@ def make_cfg(a, source: str, name: str | None, mode: str, param_value: str = "",
                        simplify_size=a.simplify_size, mesh_parallel=a.mesh_parallel, **bc,
                        dp_type=a.dp_type if bc["bc"] == "pressure" else "total",
                        outlet_p=(a.outlet_p or "").strip(), model=a.model, t_in=a.t_in, p_op=a.p_op,
-                       wall_t=a.wall_t, wall_q=a.wall_q, gas_mw=a.gas_mw, gas_cp=a.gas_cp, gas_mu=a.gas_mu,
+                       wall_t=_wall_t(a)[0], wall_q=a.wall_q, wall_t_map=_wall_t(a)[1],
+                       gravity=(getattr(a, "gravity", "") or "").strip(), vof=(getattr(a, "vof", "") or "").strip(),
+                       solid=(getattr(a, "solid", "") or "").strip(), solid_q=float(getattr(a, "solid_q", 0.0) or 0.0), gas_mw=a.gas_mw, gas_cp=a.gas_cp, gas_mu=a.gas_mu,
                        gas_pr=a.gas_pr, transient=a.transient, end_time=a.end_time, max_co=a.max_co,
                        rot_rpm=a.rot_rpm, rot_axis=a.rot_axis, rot_origin=a.rot_origin, rot_radius=a.rot_radius,
-                       rot_length=a.rot_length, quasi2d=a.quasi_2d,
+                       rot_length=a.rot_length, rot_mode=getattr(a, "rot_mode", "mrf") or "mrf", quasi2d=a.quasi_2d,
                        mesh_scale=float(getattr(a, "mesh_scale", 1.0) or 1.0),
                        roughness=getattr(a, "roughness", None), inlet_table=(getattr(a, "inlet_table", "") or "").strip(),
                        porous=(getattr(a, "porous", "") or "").strip(),
                        init_from=(getattr(a, "init_from", "") or "").strip(), resume=bool(getattr(a, "resume", False)))
+
+
+def _wall_t(a) -> tuple[float | None, str]:
+    """--wall-t: sayı -> tüm duvarlar; 'yön=K,...' -> yön bazlı harita."""
+    v = getattr(a, "wall_t", None)
+    if v in (None, ""):
+        return None, ""
+    try:
+        return float(v), ""
+    except (TypeError, ValueError):
+        PH.parse_wall_t_map(v)
+        return None, str(v).strip()
 
 
 def resolve_timeout(a) -> float:
@@ -198,6 +229,8 @@ def transparency_box(cfg: C.RunConfig, meta: dict, plan: dict, name: str, h: str
     prof = phys["prof"]
     if cfg.flow == "external":
         geo = f"Aref {meta['aref_m2'] * 1e4:.4g} cm2 | Lref {meta['lref_m'] * 1e3:.4g} mm | akış {cfg.flow_dir}"
+    elif cfg.flow == "closed":
+        geo = f"kapalı hacim | duvarlar: {', '.join(meta['patches'])} | L {meta['dh_m'] * 1e3:.4g} mm"
     else:
         ports = ", ".join(meta["patches"][:-1] if meta["patches"][-1] == "wall" else meta["patches"])
         dirs = f"{meta.get('inlet_dir_used', '?')} -> {meta.get('outlet_dirs_used', '?')}"
@@ -216,13 +249,26 @@ def transparency_box(cfg: C.RunConfig, meta: dict, plan: dict, name: str, h: str
         solver_txt = ("potentialFoam+" if prof["potential"] else "") + f"{prof['app']} {cfg.iters} iter"
     thermo = ""
     if prof["compressible"]:
-        wall = (f"duvar T={cfg.wall_t:g} K" if cfg.wall_t is not None else
+        wall = (f"duvar T {cfg.wall_t_map} K" if cfg.wall_t_map else
+                f"duvar T={cfg.wall_t:g} K" if cfg.wall_t is not None else
                 f"duvar q={cfg.wall_q:g} W/m2" if cfg.wall_q is not None else "adyabatik duvar")
         thermo = f"\n| ISIL   : {prof['gas']['label']} | T_in={cfg.t_in:g} K | p_op={cfg.p_op:g} Pa | {wall} | Ma~{prof['mach']:.2f}"
+    if prof.get("cht"):
+        sd = PH.parse_solid(cfg.solid)
+        thermo += (f"\n| KATI   : cisim = {sd['label']} (k {sd['k']:g} W/mK, rho {sd['rho']:g}, cp {sd['cp']:g}) | "
+                   f"ısı üretimi {cfg.solid_q:g} W | eşlenik (chtMultiRegionSimpleFoam)")
+    elif prof.get("vof"):
+        vf = PH.parse_vof(cfg.vof, cfg.scale)
+        thermo += (f"\n| VOF    : su/hava (interFoam) | g {C.vec(PH.parse_gravity(cfg.gravity))} | başlangıç su kutusu "
+                   f"{'yok' if not vf['box'] else C.vec([round(x * 1e3, 4) for x in vf['box']]) + ' mm'} | giriş {vf['inlet']}")
+    elif prof.get("buoyant"):
+        bs = PH.buoyancy_scale(meta, cfg)
+        thermo += (f"\n| KALDIRMA: g {C.vec(PH.parse_gravity(cfg.gravity))} | dT {bs['dt']:.3g} K | L {bs['L'] * 1e3:.3g} mm | "
+                   f"Ra = {bs['ra']:.3g}{' (türbülanslı > 1e9)' if bs['ra'] > 1e9 else ''} | U_b ~ {bs['u']:.3g} m/s")
     rot = ""
     if prof["rotating"]:
         rv = PH.rotor_values(meta, cfg, plan)
-        rot = (f"\n| DÖNEN  : MRF {cfg.rot_rpm:g} dev/dk (omega {rv['omega']:.4g} rad/s) | eksen {C.vec(rv['axis'])} | "
+        rot = (f"\n| DÖNEN  : {'AMI kayan ağ' if cfg.rot_mode == 'ami' else 'MRF'} {cfg.rot_rpm:g} dev/dk (omega {rv['omega']:.4g} rad/s) | eksen {C.vec(rv['axis'])} | "
                f"r={rv['radius'] * 1e3:.4g} mm boy {rv['length'] * 1e3:.4g} mm")
     extra = []
     if cfg.roughness:
@@ -1295,7 +1341,8 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-DIR_OPTS = ("--inlet-dir", "--outlet-dir", "--flow-dir", "--min", "--max", "--values", "--base")
+DIR_OPTS = ("--inlet-dir", "--outlet-dir", "--flow-dir", "--min", "--max", "--values", "--base", "--gravity",
+            "--wall-t", "--rot-axis", "--vof")
 
 
 def normalize_argv(argv: list[str]) -> list[str]:

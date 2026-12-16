@@ -18,6 +18,8 @@ internalField   uniform {{U_INIT}};
 
 boundaryField
 {
+    #includeEtc "caseDicts/setConstraintTypes"
+
     // Giris/cikis BC'si secilen sinir kosulu moduna gore doldurulur (hiz | debi | basinc farki)
     "inlet.*"
     {

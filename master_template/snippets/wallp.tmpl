@@ -1,0 +1,13 @@
+    pwall_{{PATCH}}
+    {
+        type            surfaceFieldValue;
+        libs            (fieldFunctionObjects);
+        fields          (p);
+        operation       areaAverage;
+        regionType      patch;
+        name            {{PATCH}};
+        writeFields     false;
+        executeControl  timeStep;
+        writeControl    timeStep;
+        log             false;
+    }

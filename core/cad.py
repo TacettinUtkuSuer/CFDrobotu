@@ -28,7 +28,7 @@ def prepare_geometry(source: str, out_dir: str, flow: str = "internal", scale: f
                      outlet_dirs: str | None = None, flow_dir: str = "+x",
                      timeout: float = 30.0, extract_fluid: str = "auto",
                      preview_file: str | None = None, simplify: str = "auto",
-                     simplify_size: float | None = None) -> dict:
+                     simplify_size: float | None = None, split_walls: bool = False) -> dict:
     """STEP/STL/klasör -> constant/triSurface/domain.stl + meta sözlüğü (izole alt süreç).
 
     extract_fluid: auto | on | off  (cidarlı parçadan iç akışkan hacmi çıkarma, yalnızca STEP + iç akış)
@@ -40,8 +40,44 @@ def prepare_geometry(source: str, out_dir: str, flow: str = "internal", scale: f
             "scale": scale, "force_scale": force_scale, "inlet_dir": inlet_dir,
             "outlet_dirs": outlet_dirs, "flow_dir": flow_dir, "extract_fluid": extract_fluid,
             "preview_file": str(preview_file) if preview_file else None, "simplify": simplify,
-            "simplify_size": simplify_size}
+            "simplify_size": simplify_size, "split_walls": bool(split_walls)}
     return call_python_module("core.cad", args, timeout=timeout, stage="CAD")
+
+
+AXIS_WALLS = {"px": (1.0, 0.0, 0.0), "mx": (-1.0, 0.0, 0.0), "py": (0.0, 1.0, 0.0), "my": (0.0, -1.0, 0.0),
+              "pz": (0.0, 0.0, 1.0), "mz": (0.0, 0.0, -1.0)}
+
+
+def wall_patch_name(direction: str) -> str:
+    """'+x' / 'x' -> 'wall_px', '-y' -> 'wall_my' (yön bazlı duvar yaması adı)."""
+    d = direction.strip().lower()
+    sign = "m" if d.startswith("-") else "p"
+    ax = d.lstrip("+-")
+    if ax not in ("x", "y", "z"):
+        raise ValueError(direction)
+    return f"wall_{sign}{ax}"
+
+
+def _split_walls(labels, tri_norm, tri_area, fid, finfo):
+    """Duvar üçgenlerini dış normal yönüne göre wall_px / wall_mx ... yamalarına ayırır (düzlemsel yüzler).
+    STEP: B-rep yüz normali (eğri yüzler 'wall' kalır); STL: üçgen normali."""
+    import numpy as np
+    wall = labels == "wall"
+    if fid is not None and finfo is not None:
+        n_faces = int(fid.max()) + 1
+        fn = np.zeros((n_faces, 3))
+        np.add.at(fn, fid, tri_norm * tri_area[:, None])
+        fn /= np.maximum(np.linalg.norm(fn, axis=1), 1e-300)[:, None]
+        for i in range(n_faces):
+            if not finfo[i]["planar"]:
+                continue
+            for k, v in AXIS_WALLS.items():
+                if fn[i] @ np.array(v) > 0.999:
+                    labels[(fid == i) & wall] = f"wall_{k}"
+    else:
+        for k, v in AXIS_WALLS.items():
+            labels[wall & (tri_norm @ np.array(v) > 0.999)] = f"wall_{k}"
+    return labels
 
 
 def build_parametric(script: str, params: list[float], out_dir: str, timeout: float = 30.0) -> str:
@@ -352,7 +388,7 @@ def _prepare(a: dict) -> dict:
         v, f, labels = _load_stl_dir(src)
         v = v * scale
         mode = "stl_dir"
-        fid = None
+        fid, finfo = None, None
     elif src.suffix.lower() in (".step", ".stp"):
         solid = _load_step_solid(src)
         original = solid
@@ -381,6 +417,7 @@ def _prepare(a: dict) -> dict:
         if smode == "full":
             warnings.append("SIMPLIFY_SKIPPED: sadeleştirme yalnızca STEP girdisinde çalışır (STL üçgen ağıdır).")
         fid = None
+        finfo = None
         if flow == "internal":
             raise _Fail("NEED_PORTS", "Tek STL ile iç akışta giriş/çıkış ayrılamaz.",
                         "STEP verin ya da klasöre inlet.stl, outlet.stl, wall.stl koyun.")
@@ -458,6 +495,39 @@ def _prepare(a: dict) -> dict:
         meta["warnings"] = warnings
         if a.get("preview_file"):
             _write_preview(a["preview_file"], V, F, labels, ["body"], meta, ghost)
+        return meta
+
+    # ---------------------------------------------------------------- kapalı hacim (doğal taşınım, kavite)
+    if flow == "closed":
+        labels = np.array(["wall"] * len(F), dtype=object)
+        labels = _split_walls(labels, tri_norm, tri_area, fid, finfo)
+        names = sorted(set(labels))
+        center = (mesh.bounds[0] + mesh.bounds[1]) / 2
+        loc = None
+        for c in (center, center + 0.1 * ext):
+            cj = c + np.array(JITTER)
+            if inside(cj)[0]:
+                loc = cj
+                break
+        if loc is None:
+            g = [np.linspace(mesh.bounds[0][i], mesh.bounds[1][i], 11)[1:-1] for i in range(3)]
+            grid = np.array(np.meshgrid(*g, indexing="ij")).reshape(3, -1).T + np.array(JITTER)
+            ins = mesh.contains(grid)
+            if ins.any():
+                pts = grid[ins]
+                _, dist, _ = trimesh.proximity.closest_point(mesh, pts)
+                loc = pts[int(np.argmax(dist))]
+        if loc is None:
+            raise _Fail("LOCATION_FAIL", "Kapalı hacim içinde güvenli locationInMesh noktası bulunamadı.",
+                        "Hacim çok ince olabilir; CAD'i ve --scale değerini kontrol edin.")
+        lch = float(min(ext))
+        meta.update({"patches": names, "ports": {}, "inlet_inward": [1.0, 0.0, 0.0], "dh_m": lch, "dh_min_m": lch,
+                     "location_in_mesh": loc.tolist(),
+                     "patch_area": {n: float(tri_area[labels == n].sum()) for n in names}})
+        _write_ascii_stl(out / "domain.stl", V, F, labels, names)
+        meta["warnings"] = warnings
+        if a.get("preview_file"):
+            _write_preview(a["preview_file"], V, F, labels, names, meta, ghost)
         return meta
 
     # ---------------------------------------------------------------- iç akış: port secimi
@@ -590,6 +660,10 @@ def _prepare(a: dict) -> dict:
 
     if len(F) and (labels == "wall").sum() == 0:
         warnings.append("Duvar yüzeyi bulunamadı; tüm yüzeyler giriş/çıkış.")
+    if a.get("split_walls"):
+        labels = _split_walls(labels, tri_norm, tri_area, fid, finfo if mode == "step" else None)
+        names = sorted(set(labels), key=lambda n: (0 if n.startswith("inlet") else 1 if n.startswith("outlet") else 2, n))
+    meta["patch_area"] = {n: float(tri_area[labels == n].sum()) for n in names}
     meta.update({"patches": names, "ports": ports, "inlet_inward": inward.tolist(),
                  "dh_m": float(dh0), "dh_min_m": float(dh_min), "location_in_mesh": loc.tolist()})
     _write_ascii_stl(out / "domain.stl", V, F, labels, names)

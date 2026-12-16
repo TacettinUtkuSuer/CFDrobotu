@@ -92,6 +92,10 @@ class RunConfig:
     rot_origin: str | None = None      # model birimi
     rot_radius: float | None = None    # model birimi
     rot_length: float | None = None    # model birimi
+    solid: str = ""                    # eşlenik ısı: cisim katı bölge (malzeme adı | 'k=..,rho=..,cp=..')
+    solid_q: float = 0.0               # katıda üretilen toplam ısı [W]
+    vof: str = ""                      # iki fazlı: 'box=x0,y0,z0,x1,y1,z1[;inlet=water|air]' (interFoam)
+    rot_mode: str = "mrf"              # mrf (dönen referans çerçevesi) | ami (kayan ağ, zamana bağlı)
     quasi2d: bool = False
     mesh_scale: float = 1.0
     # --- faz 9: pürüzlülük, zamanla değişen giriş, gözenekli bölge, fan eğrisi
@@ -99,6 +103,8 @@ class RunConfig:
     inlet_table: str = ""              # "t:f,..." | "puls:A,f" | "rampa:t"
     porous: str = ""                   # "box=...;d=..;f=.." | "box=...;dp=Pa@m/s,..;len=mm"
     fan_curve: str = ""                # "Q:dp,..." (L/dk : Pa)
+    gravity: str = ""                  # kaldırma kuvveti: '-z' veya '0,0,-9.81' (buoyantSimple/PimpleFoam)
+    wall_t_map: str = ""               # yön bazlı duvar sıcaklığı: '-x=310,+x=290' [K]
     init_from: str = ""                # başlangıç alanı: önceki vakanın son çözümü (mapFields)
     resume: bool = False               # kaldığı yerden devam: aynı ağ + son zaman klasörü (imzaya girmez)
 
@@ -209,7 +215,8 @@ HASH_DEFAULTS = (("extract_fluid", "auto"), ("simplify", "auto"), ("simplify_siz
                  ("gas_pr", None), ("transient", False), ("end_time", None), ("max_co", None), ("rot_rpm", None),
                  ("rot_axis", None), ("rot_origin", None), ("rot_radius", None), ("rot_length", None),
                  ("quasi2d", False), ("mesh_scale", 1.0), ("roughness", None), ("inlet_table", ""), ("porous", ""),
-                 ("fan_curve", ""), ("init_from", ""))
+                 ("fan_curve", ""), ("init_from", ""), ("gravity", ""), ("wall_t_map", ""), ("rot_mode", "mrf"), ("vof", ""), ("solid", ""),
+                 ("solid_q", 0.0))
 
 
 def run_hash(cfg: RunConfig) -> str:
@@ -656,7 +663,7 @@ def setup_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, a
     snip = {p.stem: p.read_text() for p in (tpl / "snippets").glob("*.tmpl")}
     fo = PH.function_object_values(cfg, prof, cfg.resolved_rho())
     patch_fo = "\n".join(render(snip["patch_functions"], {"PATCH": p, **fo})
-                         for p in ([*meta["patches"]] if cfg.flow == "internal" else ["inlet", "outlet"])
+                         for p in ([*meta["patches"]] if cfg.flow != "external" else ["inlet", "outlet"])
                          if p.startswith(("inlet", "outlet")))
     extra = []
     if cfg.turb not in ("laminar", "inviscid"):
@@ -674,9 +681,23 @@ def setup_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, a
     if prof["compressible"]:
         extra.append(snip["mach"])
         extra.append(snip["wallheat"])
+    if (prof["gas"].get("liquid") or cfg.fluid == "water") and not prof.get("vof"):
+        extra.append(snip["pmin"])
+    if prof.get("vof"):
+        extra.append(snip["vof"])
+    if cfg.flow == "closed":   # kapalı hacim: duvar başına ortalama basınç (hidrostatik denetim, sızdırmazlık)
+        extra += [render(snip["wallp"], {"PATCH": pn}) for pn in meta["patches"] if pn.startswith("wall")]   # kavitasyon göstergesi: en düşük (işaretli) basınç
+    cht = bool(prof.get("cht"))
+    if cht:
+        extra.append(snip["cht_functions"])
     rot = PH.rotor_values(meta, cfg, plan) if prof["rotating"] else {}
+    ami = bool(rot) and prof.get("ami")
     if rot:
         extra.append(render(snip["forces_rotor"], {**fo, **rot}))
+    if ami:  # dönen duvar ağla birlikte hareket eder: duvar hızı ağ hızından
+        phys["U_PATCH_BC"] = "\n".join(x for x in (phys.get("U_PATCH_BC"), (
+            f"    {rot['patch']}\n    {{\n        type            movingWallVelocity;\n"
+            f"        value           uniform (0 0 0);\n    }}")) if x)
     tv = PH.time_values(meta, cfg, prof, plan)
     if prof["transient"]:
         avg = ["U", "p"] + (["T"] if prof["compressible"] else [])
@@ -706,6 +727,8 @@ def setup_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, a
         "REFINEMENT_REGIONS": "\n".join(plan["refine_regions"]),
         "EXTRA_GEOMETRY": "\n".join(plan["extra_geom"] + ([_rotor_geometry(rot)] if rot else [])),
         "EXTRA_SURFACES": _rotor_surface(plan) if rot else "",
+        "SURFACE_ZONE": ("            faceZone solid;\n            cellZone solid;\n            cellZoneInside inside;\n"
+                         if cht else ""),
         "LOCATION_IN_MESH": vec(plan.get("location_in_mesh") or meta["location_in_mesh"]),
         "ADD_LAYERS": "true" if add_layers else "false",
         "MAX_LOCAL_CELLS": 2_000_000, "MAX_GLOBAL_CELLS": 4_000_000, "N_CORES": cores,
@@ -725,6 +748,8 @@ def setup_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, a
     actions, fv = [], []
     if rot:
         actions.append(render(snip["toposet_rotor"], values))
+    if cht:
+        actions.append(snip["toposet_cht"])
     if por:
         flow_dir = meta.get("flow_dir") if cfg.flow == "external" else meta.get("inlet_inward")
         g = prof["gas"]
@@ -737,17 +762,75 @@ def setup_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, a
         phys["porous"] = {"d": d, "f": f, "length_m": plen, "box": por["box"], "dir": por["dir"],
                           "curve": por["curve"]}
     ev = {**values, "TOPOSET_ACTIONS": "\n".join(actions), "FV_OPTIONS": "\n".join(fv)}
-    files = (["constant/MRFProperties", "system/createPatchDict"] if rot else []) + \
+    files = ((["system/createPatchDict", "system/createBafflesDict", "constant/dynamicMeshDict"] if ami else
+              ["constant/MRFProperties", "system/createPatchDict"]) if rot else []) + \
         (["system/topoSetDict"] if actions else []) + (["system/fvOptions"] if fv else [])
     for rel in files:
         (case / rel).write_text(render((tpl / "extras" / rel).read_text(), ev), encoding="utf-8", newline="\n")
-    for rel in ("constant/MRFProperties", "system/createPatchDict", "system/topoSetDict", "system/fvOptions"):
+    for rel in ("constant/MRFProperties", "system/createPatchDict", "system/topoSetDict", "system/fvOptions",
+                "system/createBafflesDict", "constant/dynamicMeshDict"):
         if rel not in files:
             (case / rel).unlink(missing_ok=True)
+    if cht:
+        sd = PH.parse_solid(cfg.solid)
+        phys["solid"] = {**sd, "q_w": float(cfg.solid_q or 0.0)}
+        if (case / "constant" / "solid" / "polyMesh").exists():   # bölgeler ayrıldıktan sonra
+            _cht_regions(case, {**ev, "SOLID_K": f"{sd['k']:.9g}", "SOLID_RHO": f"{sd['rho']:.9g}",
+                                "SOLID_CP": f"{sd['cp']:.9g}", "SOLID_Q": f"{float(cfg.solid_q or 0.0):.9g}",
+                                "SOLID_LABEL": sd["label"]}, snip)
     (case / "case.foam").touch()
     phys["time"] = tv
     phys["rotor"] = rot
     return phys
+
+
+_CHT_KEEP = ("g", "regionProperties", "polyMesh", "triSurface", "extendedFeatureEdgeMesh", "fluid", "solid")
+
+
+def _cht_regions(case: Path, values: dict, snip: dict) -> None:
+    """Tek bölgeli işlenmiş sözlükleri akışkan bölgesine (fluid/) taşır, katı bölge sözlüklerini yazar.
+    Arayüz yaması fluid_to_solid duvar gibi davranır (regex gruplarına eklenir), T eşlenik sınır koşuludur."""
+    for sub, keep in (("0.orig", ("fluid", "solid")), ("constant", _CHT_KEEP), ("system", None)):
+        root = case / sub
+        dst = root / "fluid"
+        if sub == "0.orig":
+            shutil.rmtree(dst, ignore_errors=True)
+            shutil.rmtree(root / "solid", ignore_errors=True)
+        dst.mkdir(parents=True, exist_ok=True)
+        if sub == "system":
+            items = [root / "fvSchemes", root / "fvSolution"]
+        else:
+            items = [f for f in root.iterdir() if f.is_file() and f.name not in keep]
+        for f in items:
+            if f.exists():
+                shutil.move(str(f), str(dst / f.name))
+    _render_tree(TEMPLATE_DIR / "extras" / "cht", case, values)
+    wall_re = re.compile(r'(?<=[(|])body(?=[|)])')
+    for f in (case / "0.orig" / "fluid").iterdir():
+        txt = wall_re.sub("body|fluid_to_solid", f.read_text())
+        if f.name == "T":
+            i = txt.rindex("}", 0, txt.rindex("// ****")) if "// ****" in txt else txt.rindex("}")
+            txt = txt[:i] + snip["cht_interface_t"] + txt[i:]
+        f.write_text(txt, encoding="utf-8", newline="\n")
+    fvs = case / "system" / "fluid" / "fvSolution"
+    txt = fvs.read_text()
+    if '"rho.*"' not in txt:
+        txt = txt.replace("solvers\n{\n", 'solvers\n{\n    "rho.*"\n    {\n        solver          PCG;\n'
+                          '        preconditioner  DIC;\n        tolerance       1e-7;\n        relTol          0;\n'
+                          '    }\n\n', 1)
+    fvs.write_text(txt, encoding="utf-8", newline="\n")
+    # işlev nesneleri: bölgesi yazılmamış olanlar akışkan bölgesinde; cisim yaması = arayüz
+    cd = case / "system" / "controlDict"
+    lines = cd.read_text().splitlines()
+    out = []
+    for k, line in enumerate(lines):
+        out.append(line)
+        nxt = lines[k + 1] if k + 1 < len(lines) else ""
+        if re.match(r"\s+libs\s+\(", line) and "region" not in nxt:
+            out.append(re.match(r"\s+", line).group(0) + "region          fluid;")
+    txt = "\n".join(out)
+    txt = wall_re.sub("body|fluid_to_solid", txt).replace('"body.*"', '"(body|fluid_to_solid).*"')
+    cd.write_text(txt + "\n", encoding="utf-8", newline="\n")
 
 
 def _reset_zero(case: Path) -> None:
@@ -775,7 +858,10 @@ def parse_checkmesh(lines: list[str]) -> dict:
 
 
 def read_boundary(case: Path) -> dict[str, int]:
-    path = case / "constant" / "polyMesh" / "boundary"
+    return read_boundary_file(case / "constant" / "polyMesh" / "boundary")
+
+
+def read_boundary_file(path: Path) -> dict[str, int]:
     text = path.read_text(errors="replace")
     return {m.group(1): int(m.group(2))
             for m in re.finditer(r"^\s*(\w+)\s*\{[^}]*?nFaces\s+(\d+);", text, re.M | re.S)}
@@ -922,7 +1008,7 @@ def mesh_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, ru
                            hint="--quality fast veya daha büyük --timeout deneyin.")
         return left
 
-    add_layers = plan["layers"]
+    add_layers = plan["layers"] and not getattr(cfg, "solid", "")   # CHT: cisim yüzeyi iç yüz bölgesi
     par_mesh = use_parallel_mesh(cfg, plan, cores)
     for attempt in (1, 2):
         for d in ("polyMesh",):
@@ -960,11 +1046,14 @@ def mesh_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, ru
                        f"non-ortho {info['max_nonortho']:.1f})", code="BAD_MESH",
                        last_lines=_key_lines(lines), hint="Geometriyi sadeleştirin veya farklı --quality deneyin.")
     bnd = read_boundary(case)
+    cht = bool(getattr(cfg, "solid", ""))
     for p in meta["patches"]:
+        if cht and p.startswith("body"):
+            continue                      # CHT: cisim yüzeyi iç yüz bölgesi (bölgeler ayrılınca arayüz olur)
         if p not in bnd or bnd[p] == 0:
             raise CFDError("MESH", f"'{p}' yaması ağda oluşmadı (0 yüz).", code="PATCH_MISSING",
                            hint="Ağız çok küçük olabilir: --quality fine deneyin veya giriş/çıkış yönlerini kontrol edin.")
-    if cfg.flow == "internal":
+    if cfg.flow != "external":
         leak = sum(v for k, v in bnd.items() if k.startswith("background"))
         if leak > 0:
             raise CFDError("MESH", f"Ağ sızıntısı: dış kutu yüzeyleri ağda kaldı ({leak} yüz).", code="MESH_LEAK",
@@ -978,10 +1067,13 @@ def mesh_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, ru
                            hint="--porous box=x0,y0,z0,x1,y1,z1 değerlerini (model birimi, mm) akışkan içinde verin.")
     if cfg.rot_rpm:
         rot = PH.rotor_values(meta, cfg, plan)
-        echo(f"  [MESH] dönen bölge (MRF): uyumlu silindir bölge r={rot['radius'] * 1e3:.4g} mm, "
+        echo(f"  [MESH] dönen bölge ({'AMI kayan ağ' if getattr(cfg, 'rot_mode', 'mrf') == 'ami' else 'MRF'}): uyumlu silindir bölge r={rot['radius'] * 1e3:.4g} mm, "
              f"boy {rot['length'] * 1e3:.4g} mm -> '{rot['patch']}' yaması")
         runner.run(["topoSet"], "topoSet", "MESH", remaining())
         runner.run(["createPatch", "-overwrite"], "createPatch", "MESH", remaining())
+        if getattr(cfg, "rot_mode", "mrf") == "ami":
+            echo("  [MESH] kayan ağ (AMI): rotor yüzey bölgesi -> AMI1/AMI2 cyclicAMI çifti (createBaffles)")
+            runner.run(["createBaffles", "-overwrite"], "createBaffles", "MESH", remaining())
         bnd = read_boundary(case)
         info["rotor_faces"] = bnd.get(rot["patch"], 0)
         zone_cells = _cellzone_size(case, "rotor")
@@ -993,6 +1085,25 @@ def mesh_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, ru
             info["porous_cells"] = _cellzone_size(case, "porous")
         if info["rotor_faces"] == 0:
             warnings.append("ROTOR_NO_WALL: dönen bölgede duvar yüzü yok; tork hesaplanamaz (yalnızca akışkan döner).")
+    if cht:
+        echo("  [MESH] eşlenik ısı: topoSet 'fluid' bölgesi + splitMeshRegions (akışkan / katı)")
+        info["solid_cells"] = _cellzone_size(case, "solid")
+        if info["solid_cells"] == 0:
+            raise CFDError("MESH", "Katı bölge (cisim içi) hiç hücre içermiyor.", code="SOLID_EMPTY",
+                           hint="Cisim ağ çözünürlüğüne göre çok ince olabilir: --quality fine deneyin.")
+        runner.run(["topoSet"], "topoSet", "MESH", remaining())
+        for d in ("fluid", "solid"):
+            shutil.rmtree(case / "constant" / d, ignore_errors=True)
+        runner.run(["splitMeshRegions", "-cellZonesOnly", "-overwrite"], "splitMeshRegions", "MESH", remaining())
+        rb = case / "constant" / "fluid" / "polyMesh" / "boundary"
+        if not rb.exists() or "fluid_to_solid" not in rb.read_text(errors="replace"):
+            raise CFDError("MESH", "Akışkan/katı arayüzü oluşmadı (splitMeshRegions).", code="CHT_SPLIT",
+                           last_lines=_key_lines((case / "log.splitMeshRegions").read_text(
+                               errors="replace").splitlines()), hint="Cismin kapalı katı olduğunu kontrol edin.")
+        bnd = {k: v for k, v in read_boundary_file(rb).items()}
+        info["fluid_cells"] = info["cells"] - info["solid_cells"]
+        echo(f"  [MESH] akışkan {info['fluid_cells']} hücre, katı {info['solid_cells']} hücre, "
+             f"arayüz {bnd.get('fluid_to_solid', 0)} yüz")
     info["patch_faces"] = bnd
     info["layers"] = add_layers
     info["parallel"] = cores if par_mesh else 1
@@ -1006,6 +1117,9 @@ def solve_case(case: Path, cfg: RunConfig, phys: dict, cores: int, runner: Stage
     warnings: list[str] = []
     _reset_zero(case)
     mapped = init == "resume"
+    if phys["prof"].get("vof") and init != "resume":
+        echo("  [SOLVE] setFields: başlangıç sıvı bölgesi (alpha.water = 1)")
+        runner.run(["setFields"], "setFields", "SOLVER", 120)
     if init and init != "resume":
         echo(f"  [SOLVE] mapFields: başlangıç alanı {init} son çözümünden eşleniyor")
         rc, mlines = runner.run(["mapFields", init, "-consistent", "-sourceTime", "latestTime"], "mapFields",
@@ -1098,6 +1212,9 @@ def solve_case(case: Path, cfg: RunConfig, phys: dict, cores: int, runner: Stage
 
     t0 = time.time()
     used = cores
+    if prof.get("cht") and cores > 1:
+        used = cores = 1     # çok bölgeli çözüm seri (bölge başına ayrıştırma gerekmez; ağ zaten paralel)
+        phys.setdefault("notes", []).append("CHT çözümü tek çekirdekte koşuldu (ağ üretimi paralel).")
     if cores > 1:
         rc, lines = runner.run(["decomposePar", "-force"], "decomposePar", "SOLVER", 120, raise_on_fail=False)
         if rc != 0:
@@ -1177,7 +1294,8 @@ def prepare_case(cfg: RunConfig, echo=print, lock: RunLock | None = None,
     meta = prepare_geometry(cfg.source, str(case / "constant" / "triSurface"), cfg.flow, cfg.scale,
                             cfg.force_scale, cfg.inlet_dir, cfg.outlet_dir, cfg.flow_dir,
                             timeout=cfg.stage_timeout("CAD"), extract_fluid=cfg.extract_fluid,
-                            preview_file=preview_file, simplify=cfg.simplify, simplify_size=cfg.simplify_size)
+                            preview_file=preview_file, simplify=cfg.simplify, simplify_size=cfg.simplify_size,
+                            split_walls=bool(cfg.wall_t_map) or cfg.flow == "closed")
     return case, meta
 
 

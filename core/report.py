@@ -39,6 +39,12 @@ def parse_dat(case: Path, fo_name: str, file_stem: str | None = None,
     """postProcessing/<fo>/<t>/*.dat -> (sütun adları, satırlar). Yeniden başlatılan koşumlar birleştirilir.
     file_stem: aynı klasörde birden çok dosya varsa (forces: force.dat / moment.dat) yalnızca o dosya."""
     base = case / "postProcessing" / fo_name
+    if not base.exists():   # çok bölgeli (CHT): postProcessing/<bölge>/<fo>
+        base = next((d / fo_name for d in sorted((case / "postProcessing").glob("*"))
+                     if (d / fo_name).is_dir()), base) if (case / "postProcessing").is_dir() else base
+    if base.exists() and not any(_isnum(d.name) for d in base.iterdir() if d.is_dir()):
+        sub = [d for d in base.iterdir() if d.is_dir()]   # postProcessing/<fo>/<bölge>/<t>
+        base = sub[0] if len(sub) == 1 else base
     if not base.exists():
         return [], []
     cols: list[str] = []
@@ -71,6 +77,24 @@ def parse_dat(case: Path, fo_name: str, file_stem: str | None = None,
     for t in sorted(rows):
         out.extend(rows[t] if (multi or fo_name == "yPlus") else rows[t][-1:])
     return cols, out
+
+
+def foam_view(case: Path) -> Path:
+    """Çok bölgeli (CHT) vakada akışkan bölgesini tek bölgeli vaka gibi gösteren bağlantı klasörü (/tmp);
+    kesit ve 3B görüntüleyici akışkan alanlarını okur. Tek bölgeli vakada vakanın kendisi."""
+    case = Path(case)
+    if not (case / "constant" / "fluid" / "polyMesh").exists():
+        return case
+    import tempfile
+    view = Path(tempfile.mkdtemp(prefix="cfd_view_"))
+    (view / "constant").mkdir()
+    (view / "constant" / "polyMesh").symlink_to((case / "constant" / "fluid" / "polyMesh").resolve())
+    (view / "system").symlink_to((case / "system").resolve())
+    for d in case.iterdir():
+        if d.is_dir() and _isnum(d.name) and (d / "fluid").is_dir():
+            (view / d.name).symlink_to((d / "fluid").resolve())
+    (view / "case.foam").touch()
+    return view
 
 
 def _isnum(s: str) -> bool:
@@ -135,6 +159,56 @@ def strouhal(series: list[tuple[float, float]], t_start: float, length: float, u
     return float(f * length / u), rms
 
 
+def _cht_metrics(m: dict, case: Path, meta: dict, cfg, plan: dict, g: dict, per: dict, mode: str, t_end) -> None:
+    """Eşlenik ısı: katı sıcaklıkları, arayüz ısısı (katı -> akışkan) ve kaynak dengesi, cisim Nusselt sayısı."""
+    q_src = float(getattr(cfg, "solid_q", 0.0) or 0.0)
+    m["solid_q_w"] = q_src
+    for fo, col, key in (("solidTmax", "max(T)", "solid_t_max_k"), ("solidTavg", "volAverage(T)", "solid_t_avg_k"),
+                         ("solidSurfaceT", "areaAverage(T)", "solid_surface_t_k")):
+        c, r = parse_dat(case, fo)
+        ser = _col(c, r, col) or _col(c, r, "T")
+        if ser:
+            m[key] = _window(ser, mode, t_end)
+            m["history"][key] = ser
+    q_if = per.get("fluid_to_solid")
+    if q_if is not None:
+        m["heat_interface_w"] = q_if
+        if q_src > 0:
+            m["cht_balance_err_pct"] = abs(abs(q_if) - q_src) / q_src * 100
+    ts, area = m.get("solid_surface_t_k"), meta.get("surface_area_m2")
+    if q_if is not None and ts is not None and area and g.get("cp"):
+        k = g["mu"] * g["cp"] / g["Pr"]
+        dt = ts - float(cfg.t_in)
+        lref = float(plan.get("lref_m") or meta.get("lref_m") or 0.0)
+        if abs(dt) > 1e-9 and lref > 0:
+            m["h_body_w_m2k"] = abs(q_if) / (area * abs(dt))
+            m["nusselt_body"] = m["h_body_w_m2k"] * lref / k
+
+
+def _nusselt(per: dict, meta: dict, cfg, g: dict) -> dict | None:
+    """Kapalı kavite: sıcak duvar (en yüksek T) ısısından ortalama Nu = Q L / (A k dT), L = sıcak-soğuk arası mesafe."""
+    from core import physics as PH
+    wmap = PH.parse_wall_t_map(getattr(cfg, "wall_t_map", ""))
+    if len(wmap) < 2 or not g.get("cp"):
+        return None
+    hot = max(wmap, key=wmap.get)
+    cold = min(wmap, key=wmap.get)
+    area = (meta.get("patch_area") or {}).get(hot)
+    if hot not in per or not area:
+        return None
+    ax = "xyz".index(hot[-1])
+    L = meta["bbox_max"][ax] - meta["bbox_min"][ax]
+    k = g["mu"] * g["cp"] / g["Pr"]
+    dt = wmap[hot] - wmap[cold]
+    if dt <= 0 or k <= 0:
+        return None
+    nu_hot = abs(per[hot]) * L / (area * k * dt)
+    out = {"nusselt": nu_hot, "nusselt_patch": hot}
+    if cold in per and (meta.get("patch_area") or {}).get(cold):
+        out["nusselt_cold"] = abs(per[cold]) * L / (meta["patch_area"][cold] * k * dt)
+    return out
+
+
 def collect_metrics(res, cfg) -> dict:
     """CaseResult -> fiziksel metrikler (SI) + geçmiş serileri."""
     case, meta, plan = res.case_dir, res.meta, res.plan
@@ -147,6 +221,8 @@ def collect_metrics(res, cfg) -> dict:
     rho = cfg.resolved_rho()
     p_op = float(getattr(cfg, "p_op", 101325.0))
     pfac, poff = (1.0, p_op) if comp else (rho, 0.0)  # şablon p -> gösterge Pa
+    if prof.get("vof"):
+        pfac, poff = 1.0, 0.0   # interFoam: p [Pa], pRefValue 0 -> gösterge
     u_ref = res.phys.get("u_ref") or cfg.vel or 0.0
     m: dict = {"flow_type": cfg.flow, "velocity_ms": u_ref, "rho": rho, "nu": cfg.resolved_nu(),
                "reynolds": res.phys["reynolds"], "mesh_cells": res.mesh["cells"], "iterations": res.solver["iter"],
@@ -157,7 +233,7 @@ def collect_metrics(res, cfg) -> dict:
                "solver": prof["app"], "transient": trans, "time_end_s": res.solver.get("t") if trans else None,
                "mach_ref": prof.get("mach"), "mach_max": res.solver.get("mach_max"), "mass_flow_kgs": None}
 
-    ports = [p for p in meta["patches"] if p.startswith(("inlet", "outlet"))] if cfg.flow == "internal" \
+    ports = [p for p in meta["patches"] if p.startswith(("inlet", "outlet"))] if cfg.flow != "external" \
         else ["inlet", "outlet"]
     q, ptot, pst, qmag, qhist, ptot_hist, temp = {}, {}, {}, {}, {}, {}, {}
     for p in ports:
@@ -219,7 +295,7 @@ def collect_metrics(res, cfg) -> dict:
             sw = sum(w)
             return sum(wi * vals[p] for wi, p in zip(w, plist)) / sw if sw else None
 
-        if cfg.flow == "internal":
+        if cfg.flow != "external":
             p0_in, p0_out = mw(ptot, inlets, -1), mw(ptot, outlets, 1)
             ps_in, ps_out = mw(pst, inlets, -1), mw(pst, outlets, 1)
             if p0_in is not None and p0_out is not None:
@@ -271,6 +347,7 @@ def collect_metrics(res, cfg) -> dict:
 
     if comp:
         c, r = parse_dat_multi(case, "wallHeatFlux")
+        per: dict = {}
         if r:
             last_t = r[-1][0]
             tot = [row for row in r if row[0] >= (t_end or last_t) * 0.5] if trans else \
@@ -278,6 +355,17 @@ def collect_metrics(res, cfg) -> dict:
             if tot:
                 n_t = len({row[0] for row in tot})
                 m["heat_w"] = sum(row[-1] for row in tot if isinstance(row[-1], float)) / max(n_t, 1)
+            per = {}
+            for row in tot:
+                if isinstance(row[-1], float) and len(row) > 2:
+                    per[str(row[1])] = per.get(str(row[1]), 0.0) + row[-1] / max(n_t, 1)
+            if per:
+                m["wall_heat_w"] = {k: float(f"{v:.6g}") for k, v in sorted(per.items())}
+            nu_ = _nusselt(per, meta, cfg, g)
+            if nu_:
+                m.update(nu_)
+        if prof.get("cht"):
+            _cht_metrics(m, case, meta, cfg, plan, g, per, mode, t_end)
         if m.get("dt_k") is not None and m.get("mass_flow_kgs") and m.get("heat_w") is not None and g.get("cp"):
             q_adv = m["mass_flow_kgs"] * g["cp"] * m["dt_k"]
             m["heat_adv_w"] = q_adv
@@ -303,6 +391,41 @@ def collect_metrics(res, cfg) -> dict:
                 and str(row[1]).startswith(("wall", "body"))]
         if vals:
             m["y_plus_avg"] = sum(vals) / len(vals)
+    # VOF: toplam sıvı hacmi (korunum), duvar ortalama basınçları (hidrostatik)
+    if prof.get("vof"):
+        c, r = parse_dat(case, "liquidVolume")
+        lv = _col(c, r, "alpha.water")
+        if lv:
+            m["liquid_volume_m3"] = lv[-1][1]
+            m["liquid_volume_start_m3"] = lv[0][1]
+            if abs(lv[0][1]) > 1e-30:
+                m["liquid_volume_change_pct"] = 100.0 * (lv[-1][1] - lv[0][1]) / lv[0][1]
+            m["history"]["liquid_volume_m3"] = lv
+    if cfg.flow == "closed":
+        wp = {}
+        for pn in meta["patches"]:
+            if pn.startswith("wall"):
+                c, r = parse_dat(case, f"pwall_{pn}")
+                col = _col(c, r, "areaAverage(p)") or _col(c, r, "p")
+                if col:
+                    wp[pn] = _window(col, mode, t_end) * pfac + poff
+        if wp:
+            m["wall_p_avg_pa"] = {k: float(f"{v:.6g}") for k, v in sorted(wp.items())}
+    # kavitasyon (sıvı): en düşük mutlak basınç vs buhar basıncı, kavitasyon sayısı sigma
+    c, r = parse_dat(case, "pMinMax")
+    pmin = _col(c, r, "min(p)")
+    if pmin:
+        from core import physics as PH
+        p_abs = _window(pmin, mode, t_end) * pfac + poff + (0.0 if comp else p_op)
+        if mode != "steady":
+            p_abs = min(v for _, v in pmin) * pfac + poff + (0.0 if comp else p_op)
+        pv = PH.vapor_pressure(cfg.fluid, float(getattr(cfg, "t_in", 293.15)))
+        m["p_min_abs_pa"] = p_abs
+        if pv is not None:
+            m["p_vapor_pa"] = pv
+            dyn = 0.5 * rho * max(u_ref, 1e-9) ** 2
+            m["cavitation_sigma"] = (p_op - pv) / dyn
+            m["cavitation_margin_pa"] = p_abs - pv
     return m
 
 
@@ -379,9 +502,22 @@ def health_checks(m: dict, cfg) -> list[str]:
             w.append(f"YPLUS: ortalama y+ = {yp:.0f} (> 300); duvar ağı çok kaba.")
     # 6) Enerji dengesi (ısıl analiz)
     ee = m.get("energy_err_pct")
+    if m.get("cht_balance_err_pct") is not None and m["cht_balance_err_pct"] > 5:
+        w.append(f"CHT_BALANCE: katıda üretilen {m.get('solid_q_w', 0):.4g} W, arayüzden akışkana geçen "
+                 f"{abs(m.get('heat_interface_w') or 0):.4g} W (fark %{m['cht_balance_err_pct']:.1f}); "
+                 "katı sıcaklığı henüz oturmamış: --iter artırın.")
     if ee is not None and abs(m.get("heat_w") or 0) > 1e-6 and ee > 2.0 and not trans:
         w.append(f"ENERGY_BALANCE: duvar ısısı {m['heat_w']:.4g} W, akışkanın taşıdığı {m.get('heat_adv_w', 0):.4g} W "
                  f"(%{ee:.1f} fark > %2); --iter artırın.")
+    # 6b) Kavitasyon (sıvı)
+    if m.get("cavitation_margin_pa") is not None:
+        if m["cavitation_margin_pa"] < 0:
+            w.append(f"CAVITATION: en düşük mutlak basınç {m['p_min_abs_pa']:.0f} Pa < buhar basıncı "
+                     f"{m['p_vapor_pa']:.0f} Pa; kavitasyon bekleniyor (tek fazlı sonuç geçersiz bölgede). "
+                     "--p-op artırın, hızı düşürün veya geometriyi yumuşatın.")
+        elif m["cavitation_margin_pa"] < 0.2 * max(float(getattr(cfg, "p_op", 101325.0)), 1.0):
+            w.append(f"CAVITATION: en düşük mutlak basınç {m['p_min_abs_pa']:.0f} Pa buhar basıncına yakın "
+                     f"(pay {m['cavitation_margin_pa']:.0f} Pa); kavitasyon başlangıcı riski.")
     # 7) Laminer varsayım
     re_ = m.get("reynolds") or 0
     if cfg.turb == "laminar" and cfg.flow == "internal" and re_ > 2300:
@@ -392,8 +528,8 @@ def health_checks(m: dict, cfg) -> list[str]:
 # =============================================================================
 # güven puanı (0-100): sağlık uyarıları + ağ kalitesi + ağ bağımsızlığı (GCI) + doğrulanmış fizik sınıfı
 # =============================================================================
-CONF_PENALTY = {"CONVERGENCE": 20, "MASS_BALANCE": 20, "STEADY_STATE": 20, "END_TIME": 25, "MACH": 20,
-                "BACKFLOW": 10, "YPLUS": 10, "ENERGY_BALANCE": 15, "LAMINAR_RE": 15}
+CONF_PENALTY = {"CAVITATION": 15, "CONVERGENCE": 20, "MASS_BALANCE": 20, "STEADY_STATE": 20, "END_TIME": 25, "MACH": 20,
+                "BACKFLOW": 10, "YPLUS": 10, "ENERGY_BALANCE": 15, "LAMINAR_RE": 15, "CHT_BALANCE": 15}
 QUALITY_PENALTY = {"fast": 15, "medium": 5, "fine": 0}
 
 
@@ -594,7 +730,7 @@ def _slice_worker(a: dict) -> dict:
     from matplotlib.tri import Triangulation
 
     case = Path(a["case"])
-    reader = pv.OpenFOAMReader(str(case / "case.foam"))
+    reader = pv.OpenFOAMReader(str(foam_view(case) / "case.foam"))
     times = reader.time_values
     if len(times) == 0:
         raise RuntimeError("zaman klasörü yok")
@@ -701,7 +837,7 @@ def _view3d_worker(a: dict) -> dict:
 
     case = Path(a["case"])
     rho = float(a["rho"])
-    reader = pv.OpenFOAMReader(str(case / "case.foam"))
+    reader = pv.OpenFOAMReader(str(foam_view(case) / "case.foam"))
     if len(reader.time_values) == 0:
         raise RuntimeError("zaman klasörü yok")
     reader.set_active_time_value(reader.time_values[-1])
@@ -727,7 +863,7 @@ def _view3d_worker(a: dict) -> dict:
     walls = []
     if bnd is not None:
         for nm in bnd.keys():
-            if nm.startswith(("wall", "body")) and bnd[nm] is not None and bnd[nm].n_cells:
+            if nm.startswith(("wall", "body", "fluid_to_solid")) and bnd[nm] is not None and bnd[nm].n_cells:
                 walls.append(bnd[nm].extract_surface())
     if walls:
         surf = walls[0].merge(walls[1:]) if len(walls) > 1 else walls[0]
@@ -873,7 +1009,8 @@ def _phys_settings(cfg, res) -> dict:
         g = prof["gas"]
         out.update({"gas": g.get("label"), "t_in_k": cfg.t_in, "p_op_pa": cfg.p_op, "gamma": round(g["gamma"], 4),
                     "cp": g["cp"], "mu": g["mu"],
-                    "wall_thermal": (f"T={cfg.wall_t:g} K" if cfg.wall_t is not None else
+                    "wall_thermal": (f"T {cfg.wall_t_map} K" if getattr(cfg, "wall_t_map", "") else
+                                     f"T={cfg.wall_t:g} K" if cfg.wall_t is not None else
                                      f"q={cfg.wall_q:g} W/m2" if cfg.wall_q is not None else "adyabatik")})
     tv = res.phys.get("time") or {}
     if prof.get("transient"):
@@ -896,6 +1033,10 @@ def _phys_settings(cfg, res) -> dict:
                     "porous_len_m": float(f"{por['length_m']:.4g}"), "porous_cells": res.mesh.get("porous_cells")})
     if getattr(cfg, "fan_curve", ""):
         out["fan_curve"] = cfg.fan_curve
+    if prof.get("buoyant"):
+        bs = PH.buoyancy_scale(res.meta, cfg)
+        out.update({"gravity": cfg.gravity, "rayleigh": float(f"{bs['ra']:.4g}"), "buoy_dt_k": bs["dt"],
+                    "buoy_len_m": bs["L"]})
     return out
 
 
@@ -946,6 +1087,25 @@ def write_report(dest: Path, s: dict) -> Path:
         cards.append(("T<sub>çıkış</sub> (ΔT)", f"{fmt(m['t_out_k'], 5, 'K')} ({fmt(m.get('dt_k'), 3, 'K')})"))
     if m.get("heat_w") is not None and abs(m["heat_w"]) > 1e-9:
         cards.append(("Duvar ısısı", fmt(m["heat_w"], 4, "W")))
+    if m.get("nusselt") is not None:
+        cards.append((f"Nusselt ({html.escape(m.get('nusselt_patch', ''))})", fmt(m["nusselt"], 4)))
+    if st.get("rayleigh") is not None:
+        cards.append(("Rayleigh", fmt(st["rayleigh"], 4)))
+    if m.get("solid_t_max_k") is not None:
+        cards += [("Katı T<sub>max</sub> / ort.", f"{fmt(m['solid_t_max_k'], 5, 'K')} / "
+                                                  f"{fmt(m.get('solid_t_avg_k'), 5, 'K')}"),
+                  ("Katı yüzey T<sub>ort</sub>", fmt(m.get("solid_surface_t_k"), 5, "K")),
+                  ("Arayüz ısısı (kaynak)", f"{fmt(abs(m.get('heat_interface_w') or 0), 4, 'W')} "
+                                            f"({fmt(m.get('solid_q_w'), 4, 'W')})")]
+        if m.get("nusselt_body") is not None:
+            cards.append(("Cisim Nu (h)", f"{fmt(m['nusselt_body'], 4)} ({fmt(m.get('h_body_w_m2k'), 4, 'W/m²K')})"))
+    if m.get("liquid_volume_m3") is not None:
+        cards.append(("Sıvı hacmi (değişim)", f"{fmt(m['liquid_volume_m3'] * 1e6, 5, 'cm³')} "
+                                              f"({fmt(m.get('liquid_volume_change_pct'), 3, '%')})"))
+    if m.get("wall_p_avg_pa"):
+        lo_hi = sorted(m["wall_p_avg_pa"].items(), key=lambda kv: kv[1])
+        cards.append(("Duvar p (min / max)", f"{html.escape(lo_hi[0][0])} {fmt(lo_hi[0][1], 4, 'Pa')} / "
+                                             f"{html.escape(lo_hi[-1][0])} {fmt(lo_hi[-1][1], 4, 'Pa')}"))
     if m.get("mach_max") is not None:
         cards.append(("max Mach", fmt(m["mach_max"], 3)))
     if m.get("strouhal") is not None:
@@ -954,6 +1114,10 @@ def write_report(dest: Path, s: dict) -> Path:
         cards.append(("C<sub>l</sub> rms", fmt(m["cl_rms"], 3)))
     if m.get("torque_nm") is not None:
         cards += [("Rotor torku", fmt(m["torque_nm"], 4, "N·m")), ("Mil gücü", fmt(m.get("shaft_power_w"), 4, "W"))]
+    if m.get("p_min_abs_pa") is not None:
+        cav = f" (σ {fmt(m.get('cavitation_sigma'), 3)})" if m.get("cavitation_sigma") is not None else ""
+        cards.append(("p<sub>min</sub> mutlak / p<sub>v</sub>", f"{fmt(m['p_min_abs_pa'], 4, 'Pa')} / "
+                      f"{fmt(m.get('p_vapor_pa'), 3, 'Pa')}{cav}"))
     cards += [("Reynolds", fmt(m.get("reynolds"), 4)), ("max |U|", fmt(m.get("u_max_ms"), 3, "m/s")),
               ("y+ ort.", fmt(m.get("y_plus_avg"), 3)), ("Hücre", fmt(m.get("mesh_cells", 0)))]
     cf = s.get("confidence")
