@@ -1,6 +1,6 @@
-"""Arayuz bilesenleri: saf HTML ureticileri (Streamlit'e bagimli degil -> test edilebilir).
+"""Arayüz bileşenleri: saf HTML üreticileri (Streamlit'e bağımlı değil -> test edilebilir).
 
-Tum stiller ui/theme.css icindedir; burada yalnizca sinif adlari ve kucuk satir ici SVG ikonlar kullanilir.
+Tüm stiller ui/theme.css içindedir; burada yalnızca sınıf adları ve küçük satır içi SVG ikonlar kullanılır.
 """
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 
 CSS_FILE = Path(__file__).resolve().parent / "theme.css"
 
-# Lucide tarzi 24x24 cizgi ikonlar (cevrimdisi, satir ici)
+# Lucide tarzi 24x24 çizgi ikonlar (çevrimdışı, satır içi)
 _ICONS = {
     "cube": '<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
     "wind": '<path d="M17.7 7.7a2.5 2.5 0 1 1 1.8 4.3H2"/><path d="M9.6 4.6A2 2 0 1 1 11 8H2"/><path d="M12.6 19.4A2 2 0 1 0 14 16H2"/>',
@@ -58,7 +58,7 @@ def pill(text: str, tone: str = "idle") -> str:
 
 def card_head(title: str, desc: str = "", ic: str = "cube") -> str:
     d = f'<div class="d">{esc(desc)}</div>' if desc else ""
-    return f'<div class="card-head"><div class="ic">{icon(ic)}</div><div><div class="t">{esc(title)}</div>{d}</div></div>'
+    return f'<div class="card-head"><div class="iç">{icon(ic)}</div><div><div class="t">{esc(title)}</div>{d}</div></div>'
 
 
 def page_head(title: str, desc: str = "") -> str:
@@ -67,7 +67,7 @@ def page_head(title: str, desc: str = "") -> str:
 
 
 def num(v, nd: int = 4) -> str:
-    """Anlamli basamakli, Turkce ondalik virgullu gosterim."""
+    """Anlamlı basamaklı, Türkçe ondalık virgüllü gösterim."""
     if v is None or (isinstance(v, float) and not math.isfinite(v)):
         return "—"
     if isinstance(v, bool):
@@ -83,7 +83,7 @@ def num(v, nd: int = 4) -> str:
 
 
 def kpis(items: list[tuple], compact: bool = False) -> str:
-    """items: (etiket, deger, birim, alt_yazi, vurgu_rengi)"""
+    """items: (etiket, değer, birim, alt_yazi, vurgu_rengi)"""
     out = []
     for it in items:
         k, v, unit, sub, accent = (list(it) + [""] * 5)[:5]
@@ -95,20 +95,28 @@ def kpis(items: list[tuple], compact: bool = False) -> str:
 
 
 def note(text: str, tone: str = "warn") -> str:
-    """'KOD: aciklama' bicimindeki uyari -> etiketli satir."""
+    """'KOD: açıklama' biçimindeki uyarı -> etiketli satır."""
     m = re.match(r"^([A-Z_]{3,}):\s*(.*)$", str(text), re.S)
     tag, body = (m.group(1), m.group(2)) if m else ({"warn": "UYARI", "info": "BİLGİ", "ok": "OK", "err": "HATA"}[tone], text)
     return f'<div class="note {tone}"><span class="tag">{esc(tag)}</span><span>{esc(body)}</span></div>'
 
 
-# ----------------------------------------------------------------------------- canli is durumu
+# ----------------------------------------------------------------------------- canlı is durumu
 STAGES = [("CAD", "Geometri"), ("MESH", "Ağ"), ("SOLVE", "Çözüm"), ("REPORT", "Rapor")]
 _RE_ITER = re.compile(r"\[SOLVE\] iter\s+(\d+)")
 _RE_BATCH = re.compile(r"\[(OPT|SWEEP) (\d+)/(\d+)\]")
 
 
+_FOLD = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+
+
+def _fold(s: str) -> str:
+    """Türkçe karakterleri ASCII'ye katlar (eski ve yeni log biçimleri aynı ayrıştırılsın)."""
+    return s.translate(_FOLD).upper()
+
+
 def parse_progress(lines: list[str], iters_total: int | None) -> dict:
-    """Log kuyrugundan asama, iterasyon ve toplu is (opt/sweep) ilerlemesini cikarir."""
+    """Log kuyruğundan aşama, iterasyon ve toplu is (opt/sweep) ilerlemesini çıkarır."""
     stage, it, batch, state = None, None, None, None
     for ln in lines:
         for key, _ in STAGES:
@@ -120,11 +128,12 @@ def parse_progress(lines: list[str], iters_total: int | None) -> dict:
         m = _RE_BATCH.search(ln)
         if m:
             batch = (m.group(1), int(m.group(2)), int(m.group(3)))
+        f = _fold(ln)
         if "=== ERROR_DIGEST ===" in ln:
             state = "error"
-        elif "+-- SONUC" in ln or "OPTIMIZASYON OZETI" in ln or "TARAMA OZETI" in ln:
+        elif "+-- SONUC" in f or "OPTIMIZASYON OZETI" in f or "TARAMA OZETI" in f:  # katlanmis (ASCII) karsilastirma
             state = "done"
-        elif "PREFLIGHT OK" in ln:
+        elif "PREFLIGHT OK" in f or "ON KONTROL TAMAM" in f:
             state = "preflight"
     frac = None
     if stage == "SOLVE" and it and iters_total:

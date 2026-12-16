@@ -44,6 +44,18 @@ Her `CODE` gorevinde:
   Palet notr grafit + tek vurgu petrol (#1fa198); mavi/mor isilti ve gradyan KULLANILMAZ (kullanici istegi).
   Kenarlikli kartlar `st.container(border=True, key="card_*")` -> CSS `[class*="st-key-card_"]`.
   fileWatcherType=none: ui/ ve core/ degisiklikleri icin Streamlit yeniden baslatilmali (docker compose restart).
+- Sadelestirme (core/simplify.py, cad alt sureci, extract'ten ONCE): dis = serbest-bicim yuzey kumesi + eksen adayi
+  (silindir/koni eksenleri, PCA, XYZ) + cember uydurma, 360 derece kapsama ve iki yanak normali. Dolgu yaricapi dis
+  tepesine/dibine TAM esitlenmez (cakisik Boolean OCC'de kirik serit birakir; fuzzy de cozmez): eps kaydirilir, kalan
+  ince basamak halkalari defeaturing ile silinir (yoksa extract onlari sahte agiz sanar). BRepAlgoAPI_Defeaturing
+  dakikalarca takilabilir -> catallanmis alt surec + 12 sn sert sinir. Bu OCP surumunde TopTools liste/harita
+  siniflari yok: komsuluk kenar hash'i ile, AddFaceToRemove tek tek.
+- Paralel: opt LHS / sweep vakalari ThreadPoolExecutor ile (her vaka kendi alt sureclerinde); echo is parcacigi
+  etiketli + kilitli, results.csv _CSV_LOCK, RunLock "cases" listesi (sweep_orphans hepsini korur), STOP_EVENT
+  durdurmada yeni asama baslatmaz. snappy paralel: decomposePar -> mpirun -parallel -> reconstructParMesh -constant.
+  --cores auto ~20k hucre/cekirdek; mesh_parallel / cores hash'e girmez, simplify=auto ve simplify_size=None da girmez.
+- Turkce karakter: tum kullaniciya donuk metin UTF-8 Turkce; ui.parse_progress Turkce karakteri ASCII'ye katlayip
+  karsilastirir (eski loglar da calisir). compose: PYTHONIOENCODING/PYTHONUTF8; cfd.bat chcp 65001.
 
 ## Faz ilerleme tablosu
 | Faz | Icerik | Durum |
@@ -55,3 +67,4 @@ Her `CODE` gorevinde:
 | 4  | app.py, baslat.bat, ROUTER.md + docs/, README.md, USAGE.md | TAMAM |
 | 5  | 3B onizleme, --extract-fluid (cidarli parca), 3B sonuc goruntuleyici, export3d | TAMAM |
 | 6  | Koyu profesyonel arayuz (grafit + petrol, Inter/JetBrains Mono gomulu, ui/) | TAMAM |
+| 7  | --simplify (dis/radyus/pah/delik), paralel opt/sweep, paralel snappy, uyarlanir cekirdek, tam Turkce | TAMAM |

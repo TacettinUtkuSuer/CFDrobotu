@@ -8,10 +8,10 @@ katsayısı (C<sub>d</sub>) ve manifold debi dağılımı gibi metrikleri tek do
 ```
 cfd.bat run geometries\test_manifold_2outlet.step --vel 2 --inlet-dir -x --outlet-dir +y,-y
 
-+-- SONUC -------------------------------------------------------------
-| dP_total = 3.5949 Pa | dP_static = 1.7014 Pa | Q = 24.0214 L/dk | kutle hatasi %8.3e-05
-| Cikislar: outlet_1 %50.0, outlet_2 %50.0
-| 31,560 hucre | 300 iter | 23 sn | runs/manifold/report.html
++-- SONUÇ -------------------------------------------------------------
+| dP_total = 3.5949 Pa | dP_static = 1.7014 Pa | Q = 24.0214 L/dk | kütle hatası %8.3e-05
+| Çıkışlar: outlet_1 %50.0, outlet_2 %50.0
+| 31,560 hücre | 300 iter | 23 sn | runs/manifold/report.html
 +----------------------------------------------------------------------
 ```
 
@@ -22,6 +22,9 @@ cfd.bat run geometries\test_manifold_2outlet.step --vel 2 --inlet-dir -x --outle
 | **Birim sigortası** | Ölçek sonrası parça 1 mm'den küçük veya 50 m'den büyükse yanlış Reynolds sayısıyla koşmaz; doğru `--scale` önerir. |
 | **Sızdırmaz STL** | STEP katısı tek seferde, ortak kenar düğümleri korunarak üçgenlenir; giriş/çıkış/duvar bölgeleri aynı kapalı yüzeyden ayrılır (T-junction sızıntısı olmaz). |
 | **Cidarlı parça desteği** | İçi boş gerçek parça (metal gövde) yüklenebilir: düz ağızlar otomatik tapalanır, iç boşluk akışkan hacmi olur (`--extract-fluid`). |
+| **Geometri sadeleştirme** | Diş/vida yüzeyleri (dış diş -> anma çapı, iç diş -> düz delik), küçük radyus ve pahlar, `full` modda küçük delikler ağdan önce kaldırılır; her işlem doğrulanır, bozulursa geri alınır (`--simplify`). |
+| **Paralel optimizasyon** | Keşif (LHS) noktaları ve tarama setleri aynı anda çözülür; vaka başına çekirdek ve bellek otomatik bölünür (`--parallel`). |
+| **Paralel ağ** | Büyük ağda snappyHexMesh MPI ile paralel (decomposePar -> snappy -> reconstructParMesh), hata olursa seri ağa düşer; çekirdek sayısı ağ boyutuna göre seçilir. |
 | **3B önizleme** | Analizden önce döndürülebilir model: giriş/çıkış/duvar renkli, akış yönü oklu, ağız tablosu (Dh, alan, normal). |
 | **Profesyonel arayüz** | Koyu tema (grafit + petrol), gömülü Inter/JetBrains Mono, aşama göstergesi ve ilerleme çubuğu, metrik kartları; tamamen çevrimdışı. |
 | **3B sonuç görüntüleyici** | Duvar basıncı, X/Y/Z kesitleri, hıza göre renkli akım çizgileri; tek dosya, çevrimdışı HTML olarak paylaşım (`export3d`). |
@@ -41,24 +44,24 @@ cfd.bat run geometries\test_manifold_2outlet.step --vel 2 --inlet-dir -x --outle
 ## Sistem mimarisi
 
 ```
- Kullanici / AI asistan
-   |  cfd.bat (terminal)          baslat.bat -> tarayici --app penceresi
+ Kullanıcı / AI asistan
+   |  cfd.bat (terminal)          baslat.bat -> tarayıcı --app penceresi
    v                                          v
  +----------------------------- Docker: cfd_engine:2406 ------------------------------+
  |  cfd_tool.py  (run | opt | sweep | compare | export3d | clean, PID kilidi, kutu)    |
  |     |                         ^                                                     |
- |     |                    app.py (Streamlit, 5 sekme, 3B onizleme/sonuc, Durdur)     |
+ |     |                    app.py (Streamlit, 5 sekme, 3B önizleme/sonuç, Durdur)     |
  |     v                                                                               |
- |  core/cad.py  --[izole alt surec, 30 sn]-->  build123d / OpenCASCADE / trimesh       |
- |     |  akiskan hacmi cikarma, birim sigortasi, sizdirmaz STL, coklu cikis, Aref      |
+ |  core/cad.py  --[izole alt süreç, 30 sn]-->  build123d / OpenCASCADE / trimesh       |
+ |     |  akışkan hacmi çıkarma, birim sigortası, sızdırmaz STL, çoklu çıkış, Aref      |
  |     v                                                                               |
- |  core/cfd.py  -- /tmp/cfd_work/<vaka> (hizli Linux diski) --------------------------|
+ |  core/cfd.py  -- /tmp/cfd_work/<vaka> (hızlı Linux diski) --------------------------|
  |     |  master_template/ -> blockMesh -> surfaceFeatureExtract -> snappyHexMesh      |
- |     |  -> checkMesh -> decomposePar -> potentialFoam -> simpleFoam (bekci) ->        |
- |     |  reconstructPar   [sert timeout + surec grubu temizligi + MPI yedegi]          |
+ |     |  -> checkMesh -> decomposePar -> potentialFoam -> simpleFoam (bekçi) ->        |
+ |     |  reconstructPar   [sert timeout + süreç grubu temizliği + MPI yedeği]          |
  |     v                                                                               |
- |  core/report.py -- metrikler, 5 saglik uyarisi, grafikler, PyVista kesit + 3B veri  |
- |  core/view3d.py -- plotly sahneleri (onizleme / sonuc), cevrimdisi HTML             |
+ |  core/report.py -- metrikler, 5 sağlık uyarısı, grafikler, PyVista kesit + 3B veri  |
+ |  core/view3d.py -- plotly sahneleri (önizleme / sonuç), çevrimdışı HTML             |
  +-------------------------------------|----------------------------------------------+
                                        v
               /workspace/runs/<vaka>/report.html + summary.json   results.csv
@@ -142,21 +145,21 @@ Linux/macOS'ta `cfd.bat ...` yerine: `docker compose exec -T cfd python cfd_tool
 
 ```text
 cfd_engine/
-├── CLAUDE.md, README.md, USAGE.md, ROUTER.md   # yasalar, vitrin, kilavuz, AI yonlendirici
+├── CLAUDE.md, README.md, USAGE.md, ROUTER.md   # yasalar, vitrin, kilavuz, AI yönlendirici
 ├── Dockerfile, entrypoint.sh, docker-compose.yml, requirements.txt
 ├── baslat.bat, cfd.bat, export_offline.bat, import_offline.bat
 ├── setup_tool.py        # master_template/, test geometrileri, ROUTER.md ve docs/ kurar
 ├── cfd_tool.py          # CLI: run, opt, sweep, compare, export3d, clean
-├── app.py               # Streamlit arayuzu (sayfa duzeni)
-├── ui/                  # theme.css + components.py (koyu tema, HTML bilesenleri)
-├── static/fonts/        # Inter + JetBrains Mono (OFL, cevrimdisi)
-├── core/                # cad.py, cfd.py, report.py, view3d.py (tek sorumluluklu moduller)
+├── app.py               # Streamlit arayüzü (sayfa düzeni)
+├── ui/                  # theme.css + components.py (koyu tema, HTML bileşenleri)
+├── static/fonts/        # Inter + JetBrains Mono (OFL, çevrimdışı)
+├── core/                # cad.py, cfd.py, report.py, view3d.py (tek sorumluluklu modüller)
 ├── docs/                # 01_CAD_BUILDER, 02_CFD_RUNNER, 03_REPORT_READER (AI rehberleri)
-├── master_template/     # Sabit OpenFOAM v2406 sozlukleri
+├── master_template/     # Sabit OpenFOAM v2406 sözlükleri
 ├── geometries/          # STEP/STL ve parametrik betikler
-├── runs/                # Her vakanin hafifletilmis sonuc klasoru (git'e girmez)
+├── runs/                # Her vakanın hafifletilmis sonuç klasörü (git'e girmez)
 ├── tests/               # OpenFOAM gerektirmeyen birim testleri
-└── results.csv          # Tum kosumlarin arsivi (git'e girmez)
+└── results.csv          # Tüm koşumların arşivi (git'e girmez)
 ```
 
 ## Yapay zekâ ile birlikte çalışma

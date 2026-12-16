@@ -1,10 +1,11 @@
-"""CFD_ENGINE cekirdek paketi: ortak hata tipi, yollar ve izole alt surec yardimcilari."""
+"""CFD_ENGINE çekirdek paketi: ortak hata tipi, yollar ve izole alt süreç yardımcıları."""
 from __future__ import annotations
 
 import json
 import os
 import signal
 import subprocess
+import threading
 import sys
 import time
 from dataclasses import dataclass, field
@@ -18,13 +19,14 @@ LOCK_FILE = Path(os.environ.get("CFD_LOCK_FILE", "/tmp/cfd_active.lock"))
 RESULTS_CSV = Path(os.environ.get("CFD_RESULTS_CSV", ROOT / "results.csv"))
 
 JSON_TAG = "CFDJSON:"
-ACTIVE_PROCS: set = set()  # calisan alt surecler (sinyalde gruplariyla birlikte oldurulur)
+ACTIVE_PROCS: set = set()  # çalışan alt süreçler (sinyalde gruplarıyla birlikte öldürülür)
+STOP_EVENT = threading.Event()  # durdurma isteği: paralel is parçacıkları yeni aşama başlatmaz
 ERR_TAG = "CFDERR:"
 
 
 @dataclass
 class CFDError(Exception):
-    """Her asamada firlatilan tek hata tipi. ERROR_DIGEST bu alanlardan uretilir."""
+    """Her aşamada fırlatılan tek hata tipi. ERROR_DIGEST bu alanlardan üretilir."""
 
     stage: str
     reason: str
@@ -37,7 +39,7 @@ class CFDError(Exception):
 
 
 def kill_process_group(proc: subprocess.Popen, grace: float = 3.0) -> None:
-    """Alt surec grubunu (mpirun + simpleFoam cocuklari dahil) sahipsiz birakmadan sonlandirir."""
+    """Alt süreç grubunu (mpirun + simpleFoam çocukları dahil) sahipsiz bırakmadan sonlandırır."""
     if proc.poll() is not None:
         return
     try:
@@ -64,12 +66,22 @@ class ProcResult:
     timed_out: bool = False
 
 
+def check_stop() -> None:
+    """Durdurma istendiyse (Ctrl+C / arayüz 'Durdur') yeni alt süreç başlatılmaz."""
+    if STOP_EVENT.is_set():
+        raise CFDError("ABORT", "Kullanıcı tarafindan durduruldu.", code="INTERRUPTED",
+                       hint="Yeniden başlatabilirsiniz.")
+
+
 def run_isolated(cmd: list[str], timeout: float, cwd: str | os.PathLike | None = None,
                  env: dict | None = None) -> ProcResult:
-    """Komutu ayri surec grubunda, sert zaman asimiyla calistirir; asimda tum grubu oldurur."""
+    """Komutu ayrı süreç grubunda, sert zaman aşımıyla çalıştırır; aşımda tüm grubu öldürür."""
+    check_stop()
     proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, start_new_session=True)
     ACTIVE_PROCS.add(proc)
+    if STOP_EVENT.is_set():
+        kill_process_group(proc)
     try:
         out, err = proc.communicate(timeout=timeout)
         return ProcResult(proc.returncode, out, err)
@@ -91,8 +103,9 @@ def kill_all_active() -> None:
 
 
 def install_signal_handlers() -> None:
-    """SIGTERM/SIGINT (arayuz 'Durdur' veya Ctrl+C): sahipsiz mpirun/simpleFoam birakmadan cik."""
+    """SIGTERM/SIGINT (arayüz 'Durdur' veya Ctrl+C): sahipsiz mpirun/simpleFoam bırakmadan cik."""
     def handler(signum, _frame):
+        STOP_EVENT.set()  # paralel vakaların is parçacıkları yeni aşama başlatmasın
         kill_all_active()
         raise KeyboardInterrupt(f"sinyal {signum}")
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -103,10 +116,10 @@ def install_signal_handlers() -> None:
 
 
 def call_python_module(module: str, args: dict, timeout: float, stage: str) -> dict:
-    """`python -m <module> <json>` calistirir; son CFDJSON satirini sozluk olarak dondurur.
+    """`python -m <module> <json>` çalıştırır; son CFDJSON satırını sözlük olarak döndürür.
 
-    C++ tabanli kutuphaneler (OpenCASCADE, VTK) bu sayede kisa omurlu surecte kalir ve
-    surec kapaninca RAM isletim sistemine tamamen iade edilir.
+    C++ tabanli kutuphaneler (OpenCASCADE, VTK) bu sayede kısa ömürlü süreçte kalır ve
+    süreç kapanınca RAM işletim sistemine tamamen iade edilir.
     """
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
@@ -114,8 +127,8 @@ def call_python_module(module: str, args: dict, timeout: float, stage: str) -> d
                        cwd=str(ROOT), env=env)
     lines = (res.stdout + "\n" + res.stderr).strip().splitlines()
     if res.timed_out:
-        raise CFDError(stage, f"{module} {timeout:.0f} sn sert zaman asimini asti", code="TIMEOUT",
-                       hint="Geometri cok karmasik olabilir; --timeout ile sureyi artirin veya CAD'i sadelestirin.",
+        raise CFDError(stage, f"{module} {timeout:.0f} sn sert zaman aşımını aştı", code="TIMEOUT",
+                       hint="Geometri çok karmaşık olabilir; --timeout ile süreyi artırın veya CAD'i sadeleştirin.",
                        last_lines=lines[-3:])
     for line in reversed(res.stdout.splitlines()):
         if line.startswith(ERR_TAG):
@@ -124,8 +137,8 @@ def call_python_module(module: str, args: dict, timeout: float, stage: str) -> d
                            code=info.get("code", ""), last_lines=info.get("last_lines", []))
         if line.startswith(JSON_TAG):
             return json.loads(line[len(JSON_TAG):])
-    raise CFDError(stage, f"{module} beklenmedik sekilde sonlandi (kod {res.returncode})", code="CRASH",
-                   hint="Bagimliliklarin kurulu oldugunu kontrol edin (Docker imaji).",
+    raise CFDError(stage, f"{module} beklenmedik şekilde sonlandı (kod {res.returncode})", code="CRASH",
+                   hint="Bağımlılıkların kurulu olduğunu kontrol edin (Docker imajı).",
                    last_lines=[ln for ln in lines if ln.strip()][-3:])
 
 

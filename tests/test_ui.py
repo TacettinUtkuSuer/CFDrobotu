@@ -1,4 +1,4 @@
-"""Arayuz yardimcilari (Streamlit gerektirmez)."""
+"""Arayüz yardımcıları (Streamlit gerektirmez)."""
 import sys
 import unittest
 from pathlib import Path
@@ -20,10 +20,10 @@ class TestUiComponents(unittest.TestCase):
         self.assertEqual((p["stage"], p["iter"]), ("SOLVE", 150))
         self.assertAlmostEqual(p["frac"], 0.3)
         self.assertEqual(ui.parse_progress(["=== ERROR_DIGEST ==="], None)["state"], "error")
-        self.assertEqual(ui.parse_progress(["[OPT 3/12] kesif"], None)["batch"], ("OPT", 3, 12))
+        self.assertEqual(ui.parse_progress(["[OPT 3/12] keşif"], None)["batch"], ("OPT", 3, 12))
 
     def test_note_and_escape(self):
-        h = ui.note("YPLUS: <b>y+</b> yuksek")
+        h = ui.note("YPLUS: <b>y+</b> yüksek")
         self.assertIn(">YPLUS<", h)
         self.assertNotIn("<b>", h)
 

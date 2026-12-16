@@ -17,7 +17,7 @@ Bu kılavuz, aracı her gün kullanan tasarım mühendisi içindir. Kurulum içi
 
 > **Cidarlı (içi boş) parça doğrudan yüklenebilir.** Araç, delikli düzlemsel uç yüzeyleri (boru ağızlarını) bulur,
 > bunları dışarıdan ince bir tapa ile kapatır ve kalan kapalı boşluğu akışkan hacmi olarak alır
-> (`--extract-fluid auto`, varsayılan). Şeffaflık kutusunda `cidarli parca -> akiskan hacmi cikarildi`, ayrıca
+> (`--extract-fluid auto`, varsayılan). Şeffaflık kutusunda `cidarlı parça -> akışkan hacmi çıkarıldı`, ayrıca
 > `[INFO] FLUID_EXTRACTED` satırında parça ve akışkan hacimleri görünür. Davranışı değiştirmek için:
 > `--extract-fluid on` (zorla) / `off` (STEP zaten akışkan hacmi). Koşul: ağızlar düz kesilmiş olmalı (flanşlı ağız olur;
 > eğik/kıvrık kesilmiş ağız olmaz). Olmuyorsa iç hacmi CAD'de çıkarın ("Cavity", "Combine – Subtract").
@@ -65,9 +65,9 @@ OpenFOAM metre ile çalışır. Varsayılan `--scale 0.001`, yani CAD'in **mm** 
    - **🧊 3B Önizleme** modeli döndürülebilir 3B olarak gösterir: giriş yeşil, çıkışlar kırmızı/turuncu, duvar yarı saydam,
      akış yönü oklarla; cidarlı parçada orijinal gövde de soluk gösterilir. Üstte boyut, hacim, Dh/Aref; altta
      ağız tablosu (Dh, alan, merkez, normal). Dosya yükleyince önizleme kendiliğinden açılır. Çalışan analizi beklemez.
-   - **On kontrol (dry-run)** yaklaşık 2 saniye sürer ve hataları ağ kurmadan bulur.
+   - **Ön kontrol (dry-run)** yaklaşık 2 saniye sürer ve hataları ağ kurmadan bulur.
    - **Analizi başlat** ile koşum başlar. Alttaki **Canlı çıktı** panelinde aşama göstergesi (Geometri → Ağ → Çözüm →
-     Rapor), simpleFoam iterasyon ilerleme çubuğu ve son 80 satır akar; tarayıcı donmaz. Bitince **Sonuçları aç**
+     Rapor), simpleFoam iterasyon ilerleme çubuğu ve son 80 satır akar; tarayıcı dönmez. Bitince **Sonuçları aç**
      özet metrik kartlarını, sağlık denetimlerini, 3B sahneyi ve tam raporu gösterir.
    - **Durdur** ile çalışan analiz, `mpirun`/`snappyHexMesh` dahil tüm alt süreçleriyle anında kesilir.
 3. **2. 3B Sonuç:** Biten her vakanın etkileşimli 3B sahnesi: renk alanı |U| veya p; katmanlar duvar/cisim yüzeyi
@@ -112,6 +112,22 @@ cfd.bat run geometries/test_manifold_hollow.step --vel 2 --inlet-dir -x --outlet
 
 İç hacim otomatik çıkarılır; sonuç `test_manifold_2outlet` (akışkan hacmi modeli) ile aynıdır.
 
+### 3.2c Dişli / vidalı / radyuslu parça (sadeleştirme)
+
+```bash
+cfd.bat run geometries/test_pipe_threaded.step --vel 2
+```
+```bash
+cfd.bat run geometries/test_bolt_threaded.step --vel 10 --flow external --simplify full
+```
+
+- `--simplify auto` (varsayılan): helisel diş yüzeyleri bulunur. Dış diş anma çapında silindirle, iç diş düz delikle
+  doldurulur. Köşegenin %1'inden küçük radyus/pahlar kaldırılır.
+- `--simplify full`: ek olarak köşegenin %2'sinden küçük çaplı delikler kapanır. `--simplify-size 0.8` eşiği mm olarak verir.
+- `--simplify off`: geometri olduğu gibi ağa girer (diş başına binlerce hücre ve kötü kalite riski).
+- Sadeleştirme akışkan hacmi çıkarmadan önce yapılır: uçları dişli cidarlı boru doğrudan çözülür.
+- Ne kaldırıldığı `[INFO] SIMPLIFIED:` satırında ve önizlemede (orijinal parça yarı saydam) görünür.
+
 ### 3.3 Dış akış (sürükleme)
 
 ```bash
@@ -143,6 +159,10 @@ cfd.bat opt --script geometries/parametric_elbow.py --min 15,16 --max 60,24 --ve
   istenirse sonuç 0 sn'de bellekten gelir.
 - **Plato:** Yerel aşamada son 4 geçerli değerlendirmede iyileşme %0,5'in altındaysa erken biter.
 - **Çıktılar:** `runs/<seri>_report.html` (geçmiş grafiği + tablo), `runs/<seri>_comparison.html` (en iyi 6 tasarım).
+- **Paralellik:** `--parallel auto` (varsayılan) keşif noktalarını aynı anda çözer. 8 çekirdekli makinede fast
+  kalitede 7 vaka × 1 çekirdek; medium kalitede 3 vaka × 2 çekirdek; boş bellek yetmezse daha az vaka.
+  `--parallel 4` sayıyı sabitler, `--parallel 1` sıralı çalışır. Yerel arama sıralıdır (tüm çekirdekler tek vakada).
+  Canlı çıktıda her satırın başında vaka etiketi bulunur (`[e003] ...`).
 
 ### 3.6 Tarama ve kıyaslama
 
@@ -189,6 +209,9 @@ cfd.bat clean --purge-failed
 | `medium` | `run` varsayılanı | 60k–150k | Tasarım kararı |
 | `fine` | Son doğrulama | 150k–350k | 3 sınır tabakası; kötü çıkarsa otomatik katmansız. Varsayılan timeout 900 sn |
 
+Çekirdek sayısı (`--cores auto`) ağ tahminine göre seçilir: ~20k hücre başına 1 çekirdek, en fazla fiziksel çekirdek − 1
+(üst sınır 32, `CFD_MAX_CORES` ile değişir). 60k hücrenin üzerinde snappyHexMesh de paralel çalışır (`--mesh-parallel`).
+
 Aynı geometri ve parametrelerle tekrar `run` çalıştırırsanız sonuç **önbellekten** gelir. Yeniden çözmek için `--force` ekleyin.
 
 ---
@@ -201,12 +224,12 @@ from build123d import Cylinder, Pos, Rot, export_step
 
 def build_geometry(length: float, diameter: float) -> str:      # parametreler mm
     if diameter >= length:
-        raise ValueError("cap boydan kucuk olmali")               # optimizer FAILED + ceza ile atlar
+        raise ValueError("çap boydan küçük olmalı")               # optimizer FAILED + ceza ile atlar
     part = Pos(length / 2, 0, 0) * Rot(0, 90, 0) * Cylinder(diameter / 2, length)
     out = os.path.join(os.environ.get("CFD_GEOM_OUT", "geometries/_gen"), f"pipe_{length:g}_{diameter:g}.step")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     export_step(part, out)
-    return out                                                     # STEP yolunu dondur
+    return out                                                     # STEP yolunu döndür
 ```
 
 Kurallar:
@@ -257,9 +280,9 @@ Bir hata olduğunda terminale yalnızca beş satır basılır:
 === ERROR_DIGEST ===
 STAGE     : MESH
 CASE      : manifold_v3
-REASON    : MESH_LEAK: Ag sizintisi: dis kutu yuzeyleri agda kaldi (1240 yuz).
+REASON    : MESH_LEAK: Ağ sızıntısı: dış kutu yüzeyleri ağda kaldı (1240 yüz).
 LAST_LINES: ...
-FIX_HINT  : Geometri kapali degil veya locationInMesh hacim disinda; CAD'i kontrol edin.
+FIX_HINT  : Geometri kapalı değil veya locationInMesh hacim dışında; CAD'i kontrol edin.
 ```
 
 | Kod | Aşama | Olası neden | Çözüm |
@@ -289,7 +312,7 @@ Her başarısız koşumun logları `runs/<vaka>/logs/` altında, özeti `runs/<v
 `results.csv` Excel'de açıkken analiz bitse bile araç çökmez. Şu uyarıyı görürsünüz:
 
 ```
-[WARN] results.csv kilitli (Excel acik?); kayit results_pending.csv dosyasina yazildi
+[WARN] results.csv kilitli (Excel açık?); kayıt results_pending.csv dosyasına yazıldı
 ```
 
 Excel'i kapattıktan sonraki ilk komutta bekleyen kayıtlar otomatik olarak birleştirilir.
