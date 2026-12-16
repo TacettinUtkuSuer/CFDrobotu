@@ -23,7 +23,7 @@ CSV_COLUMNS = ["timestamp", "run_hash", "case_name", "flow_type", "param_value",
                "turb_model", "velocity_ms", "delta_p_total_pa", "delta_p_static_pa", "cd", "fd_n", "u_max_ms",
                "flow_lpm", "mass_err_pct", "reynolds", "y_plus_avg", "outlet_splits", "mesh_cells", "warnings",
                "status", "model", "bc", "mass_flow_kgs", "t_out_k", "heat_w", "mach_max", "strouhal", "cl_rms",
-               "torque_nm", "shaft_power_w"]
+               "torque_nm", "shaft_power_w", "confidence"]
 
 
 # =============================================================================
@@ -387,6 +387,108 @@ def health_checks(m: dict, cfg) -> list[str]:
     if cfg.turb == "laminar" and cfg.flow == "internal" and re_ > 2300:
         w.append(f"LAMINAR_RE: Re = {re_:,.0f} > 2300; akış büyük olasılıkla türbülanslı (--turb kOmegaSST).")
     return w
+
+
+# =============================================================================
+# güven puanı (0-100): sağlık uyarıları + ağ kalitesi + ağ bağımsızlığı (GCI) + doğrulanmış fizik sınıfı
+# =============================================================================
+CONF_PENALTY = {"CONVERGENCE": 20, "MASS_BALANCE": 20, "STEADY_STATE": 20, "END_TIME": 25, "MACH": 20,
+                "BACKFLOW": 10, "YPLUS": 10, "ENERGY_BALANCE": 15, "LAMINAR_RE": 15}
+QUALITY_PENALTY = {"fast": 15, "medium": 5, "fine": 0}
+
+
+def validation_classes(st: dict) -> list[str]:
+    """Bu vakanın fizik sınıfını kapsayan doğrulama vakaları (core/validation.py adlarıyla)."""
+    flow, model, turb = st.get("flow"), st.get("model", "incompressible"), st.get("turb")
+    lam = turb in ("laminar", "inviscid")
+    bc = st.get("bc_detail", "") or ""
+    out = []
+    if st.get("rpm"):
+        out.append("rotating_sphere")
+    if st.get("porous_d_1m2") is not None:
+        out.append("porous_plug")
+    if bc.startswith("fan"):
+        out.append("fan_curve")
+    if st.get("inlet_table"):
+        out.append("inlet_ramp")
+    if st.get("roughness_mm"):
+        out.append("pipe_rough")
+    if model == "highmach":
+        out.append("cone_mach2" if flow == "external" else "nozzle_ma2")
+    elif model == "compressible":
+        out.append("heat_balance")
+    elif flow == "external":
+        out.append("cylinder_re100" if st.get("end_time_s") else ("sphere_cd" if lam else "pipe_turbulent"))
+    else:
+        out += ["pipe_laminar", "bc_flow_rate", "bc_pressure"] if lam else ["pipe_turbulent"]
+    return out
+
+
+def _validation_status(runs: Path | None) -> dict:
+    if not runs:
+        return {}
+    p = runs / "validation_report.json"
+    try:
+        rows = json.loads(p.read_text(encoding="utf-8")).get("rows", [])
+    except (OSError, ValueError):
+        return {}
+    st: dict[str, str] = {}
+    for r in rows:
+        prev = st.get(r["case"], "PASS")
+        st[r["case"]] = "FAIL" if (r["status"] != "PASS" or prev == "FAIL") else "PASS"
+    return st
+
+
+def _gci_for(case: str, runs: Path | None) -> float | None:
+    if not runs:
+        return None
+    base = case[:-8] if case.endswith("_ms_ince") else case
+    p = runs / f"{base}_mesh_study.json"
+    try:
+        g = json.loads(p.read_text(encoding="utf-8")).get("gci") or {}
+    except (OSError, ValueError):
+        return None
+    v = g.get("gci_fine_pct")
+    return float(v) if isinstance(v, (int, float)) else None
+
+
+def confidence(s: dict, runs: Path | None = None) -> dict:
+    """Güven puanı: 100'den başlar; her uyarı türü bir kez düşer. Seviye: >=75 Yüksek, >=50 Orta, yoksa Düşük."""
+    score, why = 100, []
+    seen = set()
+    for w in s.get("warnings", []):
+        code = w.split(":")[0].strip()
+        if code in seen:
+            continue
+        seen.add(code)
+        pen = CONF_PENALTY.get(code, 5)
+        score -= pen
+        why.append(f"-{pen} {code}")
+    st = s.get("settings", {})
+    q = QUALITY_PENALTY.get(st.get("quality"), 5)
+    if q:
+        score -= q
+        why.append(f"-{q} ağ kalitesi {st.get('quality')}")
+    gci = _gci_for(s.get("case_name", ""), runs)
+    if gci is not None:
+        d = 5 if gci < 2 else 0 if gci < 5 else -5 if gci < 10 else -15
+        score += d
+        why.append(f"{d:+d} GCI %{gci:.2g}")
+    vs = _validation_status(runs)
+    cls = validation_classes(st)
+    got = [vs[c] for c in cls if c in vs]
+    if not got:
+        score -= 5
+        why.append("-5 fizik sınıfı doğrulanmamış (cfd.bat validate)")
+    elif "FAIL" in got:
+        score -= 10
+        why.append("-10 benzer doğrulama vakası başarısız")
+    else:
+        score += 5
+        why.append("+5 doğrulanmış fizik sınıfı (" + ", ".join(c for c in cls if c in vs) + ")")
+    score = max(0, min(100, score))
+    level = "Yüksek" if score >= 75 else "Orta" if score >= 50 else "Düşük"
+    return {"score": score, "level": level, "reasons": why}
 
 
 # =============================================================================
@@ -798,8 +900,9 @@ def _phys_settings(cfg, res) -> dict:
 
 
 def build_summary(name: str, cfg, res, m: dict, warnings: list[str], plots: dict, slices: dict,
-                  slice_err: str | None, run_hash: str) -> dict:
-    return {
+                  slice_err: str | None, run_hash: str, advice: list[str] | None = None,
+                  runs: Path | None = None) -> dict:
+    s = {
         "case_name": name, "run_hash": run_hash, "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "status": "OK", "settings": {
             "source": str(cfg.source), "flow": cfg.flow, "flow_dir": cfg.flow_dir, "fluid": cfg.fluid,
@@ -818,7 +921,10 @@ def build_summary(name: str, cfg, res, m: dict, warnings: list[str], plots: dict
         "mesh": {k: v for k, v in res.mesh.items() if k != "patch_faces"},
         "warnings": warnings, "slice_error": slice_err,
         "images": {**{f"plot_{k}": v for k, v in plots.items()}, **{f"slice_{k}": v for k, v in slices.items()}},
+        "advice": list(advice or []),
     }
+    s["confidence"] = confidence(s, runs)
+    return s
 
 
 def write_report(dest: Path, s: dict) -> Path:
@@ -850,7 +956,15 @@ def write_report(dest: Path, s: dict) -> Path:
         cards += [("Rotor torku", fmt(m["torque_nm"], 4, "N·m")), ("Mil gücü", fmt(m.get("shaft_power_w"), 4, "W"))]
     cards += [("Reynolds", fmt(m.get("reynolds"), 4)), ("max |U|", fmt(m.get("u_max_ms"), 3, "m/s")),
               ("y+ ort.", fmt(m.get("y_plus_avg"), 3)), ("Hücre", fmt(m.get("mesh_cells", 0)))]
+    cf = s.get("confidence")
+    if cf:
+        cards.insert(0, ("Güven puanı", f"{cf['score']} / 100 ({cf['level']})"))
     card_html = "".join(f'<div class="card"><div class="k">{k}</div><div class="v">{v}</div></div>' for k, v in cards)
+    conf_html = ""
+    if cf:
+        conf_html = ('<div class="sub">Güven puanı dökümü: ' + html.escape(" | ".join(cf["reasons"]) or "kesinti yok")
+                     + "</div>")
+    adv_html = "".join(f'<div class="sub">[TAVSİYE] {html.escape(a)}</div>' for a in s.get("advice", []))
     warn_html = "".join(f'<div class="warn">{html.escape(w)}</div>' for w in s["warnings"]) or \
         '<div class="ok">Tüm sağlık denetimleri geçti (yakınsama, kütle, Mach, geri akış, y+, enerji).</div>'
     port_html = ""
@@ -882,7 +996,8 @@ def write_report(dest: Path, s: dict) -> Path:
  &middot; {html.escape(st.get('bc_detail', ''))} &middot; {html.escape(st['fluid'])}
  &middot; {html.escape(st['turb'])} &middot; kalite {html.escape(st['quality'])} &middot; imza <code>{html.escape(s['run_hash'])}</code></div>
 <div class="cards">{card_html}</div>
-<h2>Sağlık denetimleri</h2>{warn_html}
+<h2>Sağlık denetimleri</h2>{warn_html}{conf_html}
+{"<h2>Tavsiyeler</h2>" + adv_html if adv_html else ""}
 {"".join(f'<div class="sub">[INFO] {html.escape(n)}</div>' for n in s.get("notes", []))}
 {port_html}
 <h2>Grafikler</h2><div class="grid">{plot_html or '<div class="sub">Grafik verisi yok.</div>'}</div>
@@ -1035,7 +1150,8 @@ def csv_row(s: dict, cfg) -> dict:
             "bc": s["settings"].get("bc_detail", ""), "mass_flow_kgs": m.get("mass_flow_kgs"),
             "t_out_k": m.get("t_out_k"), "heat_w": m.get("heat_w"), "mach_max": m.get("mach_max"),
             "strouhal": m.get("strouhal"), "cl_rms": m.get("cl_rms"), "torque_nm": m.get("torque_nm"),
-            "shaft_power_w": m.get("shaft_power_w")}
+            "shaft_power_w": m.get("shaft_power_w"),
+            "confidence": (s.get("confidence") or {}).get("score")}
 
 
 def failed_row(name: str, cfg, run_hash: str, err: CFDError) -> dict:
