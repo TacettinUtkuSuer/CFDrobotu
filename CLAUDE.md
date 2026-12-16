@@ -103,6 +103,8 @@ Her `CODE` gorevinde:
 - Kavitasyon: su icin fieldMinMax min(p) (mutlak = p*rho + p_op), Antoine buhar basinci; VOF'ta eklenmez.
 - AMI: snappy rotorZone faceZone -> createBaffles (AMI1/AMI2 cyclicAMI) -> dynamicMeshDict solidBody rotatingMotion;
   rotor duvari movingWallVelocity; pimple fvSolution'da pcorr + correctPhi; daima zamana bagli; buoyant ile yasak.
+  Zaman adimi hiz olcegi = max(U, omega R) ve maxDeltaT <= maxCo dmin/(omega R), maxCo 0.5 (aksi halde serbest
+  akis hizi kucukken Co 0.3 -> 2 firlar, pcorr GAMG FPE). Dogrulama: tork -%4.08.
 - VOF: interFoam (variants/interFoam), p_rgh + alpha.water, setFields (resume'da atlanir), maxAlphaCo = maxCo 0.5;
   p [Pa] pRefValue 0 -> rapor pfac 1 poff 0. Kapali hacimde son zaman = 20 L/U (U = sqrt(gL)).
 - CHT (yalniz dis akis, kararli): ana yuzeye faceZone/cellZone solid (cellZoneInside inside) -> topoSet invert ile

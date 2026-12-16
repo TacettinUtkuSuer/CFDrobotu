@@ -837,12 +837,21 @@ def time_values(meta: dict, cfg, prof: dict, plan: dict) -> dict:
     if not prof["transient"]:
         it = int(cfg.iters)
         return {"END_TIME": it, "DELTA_T": 1, "TIME_CONTROLS": "", "WRITE_CONTROL": "timeStep",
-                "WRITE_INTERVAL": max(it // 5, 1),  # ara kayıt: zaman aşımında --resume ile devam "DDT_SCHEME": "steadyState", "N_OUTER": 1,
+                "WRITE_INTERVAL": max(it // 5, 1),  # ara kayıt: zaman aşımında --resume ile devam
+                "DDT_SCHEME": "steadyState", "N_OUTER": 1,
                 "end_time": float(it), "dt": 1.0}
     u = max(prof["u_ref"], 1e-6)
     c = prof["gas"]["c"] if prof["highmach"] else 0.0
     dmin = plan["d0"] / 2 ** plan["lmax"]
-    max_co = cfg.max_co if cfg.max_co else (0.2 if prof["highmach"] else 0.5 if prof.get("vof") else 0.9)
+    max_co = cfg.max_co if cfg.max_co else (0.2 if prof["highmach"] else
+                                            0.5 if (prof.get("vof") or prof.get("ami")) else 0.9)
+    u_dt = u   # zaman adımı hız ölçeği: dönen bölgede rotor çevre hızı (AMI ağ hareketi Courant'ı belirler)
+    if prof.get("rotating"):
+        try:
+            rv = rotor_values(meta, cfg, plan)
+            u_dt = max(u, abs(rv["omega"]) * rv["radius"])
+        except (KeyError, ValueError, TypeError, ZeroDivisionError):
+            pass
     end = cfg.end_time
     if not end:
         if cfg.flow == "external":
@@ -857,8 +866,11 @@ def time_values(meta: dict, cfg, prof: dict, plan: dict) -> dict:
             if q <= 0:   # kapalı hacim: ~20 karakteristik süre (L / U)
                 q = max(meta["volume_m3"] / (20.0 * float(meta.get("dh_m") or 0.05) / u), 1e-30)
             end = (5.0 if not prof["highmach"] else 3.0) * meta["volume_m3"] / q
-    dt0 = 0.25 * max_co * dmin / (u + c)
-    lines = ["adjustTimeStep  yes;", f"maxCo           {max_co:.6g};", f"maxDeltaT       {end / 50:.6g};"]
+    dt0 = 0.25 * max_co * dmin / (u_dt + c)
+    max_dt = end / 50
+    if prof.get("ami"):   # ağ adım başına en fazla ~1 hücre dönmeli (kendi Courant'ı adjustTimeStep'e girmez)
+        max_dt = min(max_dt, max_co * dmin / max(u_dt, 1e-12))
+    lines = ["adjustTimeStep  yes;", f"maxCo           {max_co:.6g};", f"maxDeltaT       {max_dt:.6g};"]
     if prof.get("vof"):
         lines.append(f"maxAlphaCo      {max_co:.6g};")
     return {"END_TIME": f"{end:.6g}", "DELTA_T": f"{dt0:.6g}", "TIME_CONTROLS": "\n".join(lines) + "\n",
