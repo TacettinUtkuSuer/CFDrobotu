@@ -1,0 +1,18 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| CFD_ENGINE master_template - OpenFOAM ESI v2406                            |
+| setup_tool.py uretir; yer tutucu alanlari core/cfd.py doldurur           |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       uniformDimensionedVectorField;
+    location    "constant";
+    object      g;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+dimensions      [0 1 -2 0 0 0 0];
+value           {{GRAVITY}};
+
+// ************************************************************************* //

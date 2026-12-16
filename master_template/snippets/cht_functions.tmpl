@@ -1,0 +1,40 @@
+    solidSurfaceT
+    {
+        type            surfaceFieldValue;
+        libs            (fieldFunctionObjects);
+        region          fluid;
+        fields          (T);
+        operation       areaAverage;
+        regionType      patch;
+        name            fluid_to_solid;
+        writeFields     false;
+        executeControl  timeStep;
+        writeControl    timeStep;
+        log             false;
+    }
+    solidTmax
+    {
+        type            volFieldValue;
+        libs            (fieldFunctionObjects);
+        region          solid;
+        fields          (T);
+        operation       max;
+        regionType      all;
+        writeFields     false;
+        executeControl  timeStep;
+        writeControl    timeStep;
+        log             false;
+    }
+    solidTavg
+    {
+        type            volFieldValue;
+        libs            (fieldFunctionObjects);
+        region          solid;
+        fields          (T);
+        operation       volAverage;
+        regionType      all;
+        writeFields     false;
+        executeControl  timeStep;
+        writeControl    timeStep;
+        log             false;
+    }

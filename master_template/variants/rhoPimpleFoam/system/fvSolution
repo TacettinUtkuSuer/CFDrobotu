@@ -33,6 +33,13 @@ solvers
         relTol          0;
     }
 
+    "pcorr.*"
+    {
+        $p;
+        tolerance       1e-3;
+        relTol          0;
+    }
+
     "(U|h|e|k|omega|epsilon)"
     {
         solver          smoothSolver;
@@ -56,6 +63,8 @@ PIMPLE
     pMinFactor      0.1;
     pMaxFactor      2;
     transonic       no;
+    correctPhi      yes;
+    moveMeshOuterCorrectors no;
 }
 
 relaxationFactors

@@ -51,7 +51,7 @@ castellatedMeshControls
         {{SURFACE_NAME}}
         {
             level   ({{SURF_MIN}} {{SURF_MAX}});
-            regions
+{{SURFACE_ZONE}}            regions
             {
 {{SURFACE_REGIONS}}
             }

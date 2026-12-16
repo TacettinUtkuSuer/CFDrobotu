@@ -1,0 +1,23 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| CFD_ENGINE master_template - OpenFOAM ESI v2406                            |
+| setup_tool.py uretir; yer tutucu alanlari core/cfd.py doldurur           |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    location    "system";
+    object      fvSchemes;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+// Bölge şemaları system/<bölge>/ altındadır.
+ddtSchemes {}
+gradSchemes {}
+divSchemes {}
+laplacianSchemes {}
+interpolationSchemes {}
+snGradSchemes {}
+
+// ************************************************************************* //

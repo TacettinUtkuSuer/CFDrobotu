@@ -304,3 +304,151 @@ class TestResume(unittest.TestCase):
         t = (d / "system" / "controlDict").read_text()
         self.assertIn("endTime         220;", t)
         self.assertIn("writeInterval   44;", t)
+
+
+def closed_meta():
+    walls = ["wall_mx", "wall_px", "wall_my", "wall_py", "wall_mz", "wall_pz"]
+    return {"flow": "closed", "patches": walls, "ports": {}, "inlet_inward": [1, 0, 0], "dh_m": 0.05,
+            "dh_min_m": 0.05, "location_in_mesh": [0.001, 0.002, 0.003], "bbox_min": [-0.025] * 3,
+            "bbox_max": [0.025] * 3, "volume_m3": 1.25e-4, "surface_area_m2": 0.015, "longest_edge_m": 0.05,
+            "patch_area": {w: 0.0025 for w in walls}, "surface_file": "domain.stl", "surface_name": "domain"}
+
+
+def _no_placeholders(tc, d):
+    for f in d.rglob("*"):
+        if f.is_file():
+            tc.assertNotIn("{{", f.read_text(), str(f))
+
+
+class TestBuoyancy(unittest.TestCase):
+    def test_parsers(self):
+        self.assertEqual(PH.parse_gravity("-z"), [0.0, 0.0, -PH.G0])
+        self.assertEqual(PH.parse_gravity("0,0,-9.81"), [0.0, 0.0, -9.81])
+        self.assertEqual(PH.parse_wall_t_map("-x=310,+x=290"), {"wall_mx": 310.0, "wall_px": 290.0})
+        for bad in ("-q", "1,2"):
+            with self.subTest(bad=bad), self.assertRaises(CFDError):
+                PH.parse_gravity(bad)
+        with self.assertRaises(CFDError):
+            PH.parse_wall_t_map("-x=abc")
+
+    def test_closed_render_and_rules(self):
+        m = closed_meta()
+        cfg = C.RunConfig(source="", flow="closed", bc="none", vel=None, gravity="-z",
+                          wall_t_map="-x=297,+x=289", turb="laminar")
+        d = Path(tempfile.mkdtemp())
+        phys = C.setup_case(d, m, cfg, C.plan_mesh(m, cfg), 1, False)
+        self.assertEqual(phys["prof"]["app"], "buoyantSimpleFoam")
+        self.assertIn("fixedFluxPressure", (d / "0.orig" / "p_rgh").read_text())
+        t = (d / "0.orig" / "T").read_text()
+        self.assertIn("297", t)
+        self.assertIn("289", t)
+        self.assertIn("-9.80665", (d / "constant" / "g").read_text())
+        self.assertIn("pwall_wall_mz", (d / "system" / "controlDict").read_text())
+        _no_placeholders(self, d)
+        sc = PH.buoyancy_scale(m, cfg)
+        self.assertGreater(sc["ra"], 1e4)
+        for bad in (dict(gravity=""), dict(bc="velocity", vel=1.0)):
+            c2 = C.RunConfig(**{**dict(source="", flow="closed", bc="none", vel=None, gravity="-z",
+                                       wall_t_map="-x=297,+x=289"), **bad})
+            with self.subTest(bad=bad), self.assertRaises(CFDError):
+                PH.validate_options(c2, m, PH.solver_profile(c2, m))
+
+    def test_nusselt(self):
+        m = closed_meta()
+        cfg = C.RunConfig(source="", flow="closed", bc="none", gravity="-z", wall_t_map="-x=300,+x=290")
+        g = PH.gas_props(cfg)
+        k = g["mu"] * g["cp"] / g["Pr"]
+        q = 4.0 * 0.0025 * k * 10 / 0.05     # Nu = 4
+        out = R._nusselt({"wall_mx": q, "wall_px": -q}, m, cfg, g)
+        self.assertAlmostEqual(out["nusselt"], 4.0, places=6)
+        self.assertAlmostEqual(out["nusselt_cold"], 4.0, places=6)
+        self.assertEqual(out["nusselt_patch"], "wall_mx")
+
+
+class TestAmiVofCavitation(unittest.TestCase):
+    def test_ami_render(self):
+        from test_phase8 import external_meta
+        m = external_meta()
+        cfg = C.RunConfig(source="", vel=1.0, flow="external", turb="laminar", rot_rpm=100, rot_axis="z",
+                          rot_mode="ami")
+        d = Path(tempfile.mkdtemp())
+        phys = C.setup_case(d, m, cfg, C.plan_mesh(m, cfg), 1, False)
+        self.assertTrue(phys["prof"]["transient"])
+        self.assertIn("rotatingMotion", (d / "constant" / "dynamicMeshDict").read_text())
+        self.assertIn("cyclicAMI", (d / "system" / "createBafflesDict").read_text())
+        self.assertIn("movingWallVelocity", (d / "0.orig" / "U").read_text())
+        self.assertFalse((d / "constant" / "MRFProperties").exists())
+        _no_placeholders(self, d)
+
+    def test_vof_render_and_rules(self):
+        m = closed_meta()
+        cfg = C.RunConfig(source="", flow="closed", bc="none", vel=None, gravity="-z", turb="laminar",
+                          vof="box=-30,-30,-30,30,30,0", transient=True, end_time=0.1)
+        d = Path(tempfile.mkdtemp())
+        phys = C.setup_case(d, m, cfg, C.plan_mesh(m, cfg), 1, False)
+        self.assertEqual(phys["prof"]["app"], "interFoam")
+        self.assertIn("boxToCell", (d / "system" / "setFieldsDict").read_text())
+        self.assertIn("(0.03 0.03 0)", (d / "system" / "setFieldsDict").read_text())
+        cd = (d / "system" / "controlDict").read_text()
+        self.assertIn("maxAlphaCo", cd)
+        self.assertIn("liquidVolume", cd)
+        self.assertTrue((d / "0.orig" / "alpha.water").exists())
+        _no_placeholders(self, d)
+        bad = C.RunConfig(source="", flow="closed", bc="none", vof="box=0,0,0,1,1,1")
+        with self.assertRaises(CFDError):
+            PH.validate_options(bad, m, PH.solver_profile(bad, m))
+        with self.assertRaises(CFDError):
+            PH.parse_vof("box=1,2", 1e-3)
+
+    def test_vapor_pressure_and_hash(self):
+        self.assertAlmostEqual(PH.vapor_pressure("water", 293.15), 2339, delta=40)
+        self.assertAlmostEqual(PH.vapor_pressure("water", 373.15), 101325, delta=1500)
+        self.assertIsNone(PH.vapor_pressure("air", 293.15))
+        self.assertAlmostEqual(V.vof_dp_ref(6.25e-5, 0.05), 9.80665 * (998 * 0.025 + 1.2 * 0.025), places=6)
+        with tempfile.NamedTemporaryFile(suffix=".stl", delete=False) as f:
+            f.write(b"solid a\nendsolid a\n")
+        a = C.run_hash(C.RunConfig(source=f.name, vel=1))
+        b = C.run_hash(C.RunConfig(source=f.name, vel=1, gravity="", wall_t_map="", rot_mode="mrf", vof=""))
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, C.run_hash(C.RunConfig(source=f.name, vel=1, rot_mode="ami")))
+
+
+class TestCHT(unittest.TestCase):
+    def test_solid_parse(self):
+        self.assertEqual(PH.parse_solid("alüminyum")["k"], 202.4)
+        self.assertEqual(PH.parse_solid("k=16,rho=7900,cp=500")["cp"], 500.0)
+        for bad in ("unobtainium", "k=-1"):
+            with self.subTest(bad=bad), self.assertRaises(CFDError):
+                PH.parse_solid(bad)
+        self.assertAlmostEqual(V.whitaker_nu(100), 6.615, places=2)
+
+    def test_render_and_split_layout(self):
+        from test_phase8 import external_meta
+        m = external_meta()
+        cfg = C.RunConfig(source="", vel=0.03, flow="external", turb="laminar", solid="steel", solid_q=2.0)
+        prof = PH.solver_profile(cfg, m)
+        PH.validate_options(cfg, m, prof)
+        self.assertEqual(prof["app"], "chtMultiRegionSimpleFoam")
+        d = Path(tempfile.mkdtemp())
+        plan = C.plan_mesh(m, cfg)
+        C.setup_case(d, m, cfg, plan, 1, False)
+        self.assertIn("cellZoneInside inside;", (d / "system" / "snappyHexMeshDict").read_text())
+        self.assertIn("invert", (d / "system" / "topoSetDict").read_text())
+        for sub in ("solid", "fluid"):
+            (d / "constant" / sub / "polyMesh").mkdir(parents=True)
+        C.setup_case(d, m, cfg, plan, 1, False)
+        self.assertIn("turbulentTemperatureCoupledBaffleMixed", (d / "0.orig" / "fluid" / "T").read_text())
+        self.assertIn("solid_to_fluid", (d / "0.orig" / "solid" / "T").read_text())
+        self.assertIn("16.2", (d / "constant" / "solid" / "thermophysicalProperties").read_text())
+        self.assertIn("(2 0)", (d / "system" / "solid" / "fvOptions").read_text())
+        self.assertTrue((d / "system" / "fluid" / "fvSolution").exists())
+        self.assertFalse((d / "0.orig" / "U").exists())
+        cd = (d / "system" / "controlDict").read_text()
+        self.assertIn("fluid_to_solid", cd)
+        self.assertNotIn("region          fluid;\n        region", cd)
+        _no_placeholders(self, d)
+        for bad in (dict(flow="internal"), dict(transient=True), dict(gravity="-z"), dict(wall_t=350.0)):
+            c2 = C.RunConfig(**{**dict(source="", vel=0.03, flow="external", solid="steel"), **bad})
+            with self.subTest(bad=bad), self.assertRaises(CFDError):
+                PH.validate_options(c2, m if c2.flow == "external" else {**m, "flow": "internal"},
+                                    PH.solver_profile(c2, m))

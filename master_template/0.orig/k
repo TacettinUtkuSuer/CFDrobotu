@@ -18,6 +18,8 @@ internalField   uniform {{K_INIT}};
 
 boundaryField
 {
+    #includeEtc "caseDicts/setConstraintTypes"
+
     "inlet.*"
     {
         type            turbulentIntensityKineticEnergyInlet;

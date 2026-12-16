@@ -18,6 +18,8 @@ internalField   uniform {{EPSILON_INIT}};
 
 boundaryField
 {
+    #includeEtc "caseDicts/setConstraintTypes"
+
     "inlet.*"
     {
         type            turbulentMixingLengthDissipationRateInlet;

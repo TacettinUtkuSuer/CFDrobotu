@@ -585,7 +585,7 @@ castellatedMeshControls
         {{SURFACE_NAME}}
         {
             level   ({{SURF_MIN}} {{SURF_MAX}});
-            regions
+{{SURFACE_ZONE}}            regions
             {
 {{SURFACE_REGIONS}}
             }
@@ -715,6 +715,19 @@ TEMPLATES["snippets/wallheat.tmpl"] = """    wallHeatFlux
 """
 
 # Mach sayisi alani (Ma) + canli max(Ma)
+TEMPLATES["snippets/pmin.tmpl"] = """    pMinMax
+    {
+        type            fieldMinMax;
+        libs            (fieldFunctionObjects);
+        mode            component;
+        location        no;
+        fields          (p);
+        executeControl  timeStep;
+        writeControl    timeStep;
+        log             false;
+    }
+"""
+
 TEMPLATES["snippets/mach.tmpl"] = """    MachNo
     {
         type            MachNo;
@@ -750,6 +763,50 @@ TEMPLATES["snippets/fieldaverage.tmpl"] = """    fieldAverage
 
 # ----------------------------------------------------------------------------- sikistirilabilir ortak dosyalar
 # variants/<grup>/ dosyalari temel klasorun uzerine kopyalanir (core/cfd.py: solver_profile)
+TEMPLATES["extras/system/createBafflesDict"] = foam_header("dictionary", "createBafflesDict", "system") + """// Kayan ağ (AMI): snappy 'rotor' faceZone -> AMI1 / AMI2 cyclicAMI çifti
+internalFacesOnly true;
+
+baffles
+{
+    rotor
+    {
+        type            faceZone;
+        zoneName        rotor;
+        patches
+        {
+            master
+            {
+                name            AMI1;
+                type            cyclicAMI;
+                matchTolerance  0.0001;
+                neighbourPatch  AMI2;
+                transform       noOrdering;
+            }
+            slave
+            {
+                name            AMI2;
+                type            cyclicAMI;
+                matchTolerance  0.0001;
+                neighbourPatch  AMI1;
+                transform       noOrdering;
+            }
+        }
+    }
+}
+""" + END
+
+TEMPLATES["extras/constant/dynamicMeshDict"] = foam_header("dictionary", "dynamicMeshDict", "constant") + """// Kayan ağ (AMI): 'rotor' hücre bölgesi katı cisim olarak döner
+dynamicFvMesh   dynamicMotionSolverFvMesh;
+motionSolverLibs (fvMotionSolvers);
+motionSolver    solidBody;
+
+cellZone        rotor;
+solidBodyMotionFunction rotatingMotion;
+origin          {{ROT_ORIGIN}};
+axis            {{ROT_AXIS}};
+omega           {{ROT_OMEGA}};
+""" + END
+
 TEMPLATES["variants/compressible/0.orig/T"] = foam_header("volScalarField", "T", "0") + """dimensions      [0 0 0 1 0 0 0];
 
 internalField   uniform {{T_INIT}};
@@ -992,6 +1049,457 @@ wallDist
 }
 """ + END
 
+# ----------------------------------------------------------------------------- çok fazlı VOF (interFoam)
+TEMPLATES["variants/interFoam/constant/g"] = foam_header("uniformDimensionedVectorField", "g", "constant") + """dimensions      [0 1 -2 0 0 0 0];
+value           {{GRAVITY}};
+""" + END
+
+TEMPLATES["variants/interFoam/constant/transportProperties"] = foam_header("dictionary", "transportProperties", "constant") + """// İki fazlı VOF: sıvı (alpha.water = 1) + gaz
+phases          (water air);
+
+water
+{
+    transportModel  Newtonian;
+    nu              {{VOF_NU_L}};
+    rho             {{VOF_RHO_L}};
+}
+
+air
+{
+    transportModel  Newtonian;
+    nu              {{VOF_NU_G}};
+    rho             {{VOF_RHO_G}};
+}
+
+sigma           {{VOF_SIGMA}};
+""" + END
+
+TEMPLATES["variants/interFoam/0.orig/alpha.water"] = foam_header("volScalarField", "alpha.water", "0") + """dimensions      [0 0 0 0 0 0 0];
+
+internalField   uniform 0;
+
+boundaryField
+{
+    "inlet.*"
+    {
+        type            fixedValue;
+        value           uniform {{VOF_ALPHA_IN}};
+    }
+    "outlet.*"
+    {
+        type            inletOutlet;
+        inletValue      uniform 0;
+        value           uniform 0;
+    }
+    "(wall|body|tunnel|background).*"
+    {
+        type            zeroGradient;
+    }
+}
+""" + END
+
+TEMPLATES["variants/interFoam/0.orig/p"] = foam_header("volScalarField", "p", "0") + """// VOF: p = p_rgh + rho g h [Pa, gösterge]
+dimensions      [1 -1 -2 0 0 0 0];
+
+internalField   uniform 0;
+
+boundaryField
+{
+    "(inlet|outlet|wall|body|tunnel|background).*"
+    {
+        type            calculated;
+        value           uniform 0;
+    }
+}
+""" + END
+
+TEMPLATES["variants/interFoam/0.orig/p_rgh"] = foam_header("volScalarField", "p_rgh", "0") + """dimensions      [1 -1 -2 0 0 0 0];
+
+internalField   uniform 0;
+
+boundaryField
+{
+    "inlet.*"
+    {
+        type            fixedFluxPressure;
+        value           uniform 0;
+    }
+    "outlet.*"
+    {
+        type            totalPressure;
+        p0              uniform {{VOF_P_OUT}};
+        value           uniform {{VOF_P_OUT}};
+    }
+    "(wall|body|tunnel|background).*"
+    {
+        type            fixedFluxPressure;
+        value           uniform 0;
+    }
+}
+""" + END
+
+TEMPLATES["variants/interFoam/system/setFieldsDict"] = foam_header("dictionary", "setFieldsDict", "system") + """defaultFieldValues
+(
+    volScalarFieldValue alpha.water 0
+);
+
+regions
+(
+    boxToCell
+    {
+        box {{VOF_MIN}} {{VOF_MAX}};
+        fieldValues
+        (
+            volScalarFieldValue alpha.water 1
+        );
+    }
+);
+""" + END
+
+TEMPLATES["variants/interFoam/system/fvSchemes"] = foam_header("dictionary", "fvSchemes", "system") + """ddtSchemes
+{
+    default         Euler;
+}
+
+gradSchemes
+{
+    default         Gauss linear;
+}
+
+divSchemes
+{
+    div(rhoPhi,U)   Gauss linearUpwind grad(U);
+    div(phi,alpha)  Gauss vanLeer;
+    div(phirb,alpha) Gauss linear;
+    div(phi,k)      Gauss upwind;
+    div(phi,omega)  Gauss upwind;
+    div(phi,epsilon) Gauss upwind;
+    div(((rho*nuEff)*dev2(T(grad(U))))) Gauss linear;
+}
+
+laplacianSchemes
+{
+    default         Gauss linear limited corrected 0.5;
+}
+
+interpolationSchemes
+{
+    default         linear;
+}
+
+snGradSchemes
+{
+    default         limited corrected 0.5;
+}
+
+wallDist
+{
+    method          meshWave;
+}
+""" + END
+
+TEMPLATES["variants/interFoam/system/fvSolution"] = foam_header("dictionary", "fvSolution", "system") + """solvers
+{
+    "alpha.water.*"
+    {
+        nAlphaCorr      2;
+        nAlphaSubCycles 1;
+        cAlpha          1;
+        MULESCorr       yes;
+        nLimiterIter    3;
+        solver          smoothSolver;
+        smoother        symGaussSeidel;
+        tolerance       1e-8;
+        relTol          0;
+    }
+
+    "pcorr.*"
+    {
+        solver          PCG;
+        preconditioner  DIC;
+        tolerance       1e-5;
+        relTol          0;
+    }
+
+    p_rgh
+    {
+        solver          PCG;
+        preconditioner  DIC;
+        tolerance       1e-7;
+        relTol          0.05;
+    }
+
+    p_rghFinal
+    {
+        $p_rgh;
+        relTol          0;
+    }
+
+    "(U|k|omega|epsilon).*"
+    {
+        solver          smoothSolver;
+        smoother        symGaussSeidel;
+        tolerance       1e-8;
+        relTol          0;
+    }
+}
+
+PIMPLE
+{
+    momentumPredictor no;
+    nOuterCorrectors 1;
+    nCorrectors     3;
+    nNonOrthogonalCorrectors 0;
+    pRefPoint       {{PREF_POINT}};
+    pRefValue       0;
+}
+
+relaxationFactors
+{
+    equations
+    {
+        ".*"            1;
+    }
+}
+""" + END
+
+TEMPLATES["snippets/vof.tmpl"] = """    liquidVolume
+    {
+        type            volFieldValue;
+        libs            (fieldFunctionObjects);
+        fields          (alpha.water);
+        operation       volIntegrate;
+        regionType      all;
+        writeFields     false;
+        executeControl  timeStep;
+        writeControl    timeStep;
+        log             false;
+    }
+"""
+
+TEMPLATES["snippets/wallp.tmpl"] = """    pwall_{{PATCH}}
+    {
+        type            surfaceFieldValue;
+        libs            (fieldFunctionObjects);
+        fields          (p);
+        operation       areaAverage;
+        regionType      patch;
+        name            {{PATCH}};
+        writeFields     false;
+        executeControl  timeStep;
+        writeControl    timeStep;
+        log             false;
+    }
+"""
+
+# ----------------------------------------------------------------------------- kaldırma kuvveti (buoyant*)
+TEMPLATES["variants/buoyant/constant/g"] = foam_header("uniformDimensionedVectorField", "g", "constant") + """dimensions      [0 1 -2 0 0 0 0];
+value           {{GRAVITY}};
+""" + END
+
+TEMPLATES["variants/buoyant/0.orig/p"] = foam_header("volScalarField", "p", "0") + """// Kaldırma kuvvetli çözücü: p = p_rgh + rho g h (hesaplanan, mutlak [Pa])
+dimensions      [1 -1 -2 0 0 0 0];
+
+internalField   uniform {{P_INIT}};
+
+boundaryField
+{
+    "(inlet|outlet|wall|body|tunnel|background).*"
+    {
+        type            calculated;
+        value           uniform {{P_INIT}};
+    }
+}
+""" + END
+
+TEMPLATES["variants/buoyant/0.orig/p_rgh"] = foam_header("volScalarField", "p_rgh", "0") + """dimensions      [1 -1 -2 0 0 0 0];
+
+internalField   uniform {{P_INIT}};
+
+boundaryField
+{
+    "inlet.*"
+    {
+{{PRGH_INLET_BC}}
+    }
+    "outlet.*"
+    {
+{{PRGH_OUTLET_BC}}
+    }
+    "(wall|body|tunnel|background).*"
+    {
+        type            fixedFluxPressure;
+        value           uniform {{P_INIT}};
+    }
+{{PRGH_PATCH_BC}}
+}
+""" + END
+
+_BUOY_SCHEMES = """gradSchemes
+{
+    default         Gauss linear;
+}
+
+divSchemes
+{
+    default         none;
+    div(phi,U)      bounded Gauss linearUpwind grad(U);
+    div(phi,h)      bounded Gauss linearUpwind grad(h);
+    div(phi,e)      bounded Gauss linearUpwind grad(e);
+    div(phi,K)      bounded Gauss linear;
+    div(phi,k)      bounded Gauss upwind;
+    div(phi,omega)  bounded Gauss upwind;
+    div(phi,epsilon) bounded Gauss upwind;
+    div(((rho*nuEff)*dev2(T(grad(U))))) Gauss linear;
+}
+
+laplacianSchemes
+{
+    default         Gauss linear limited corrected 0.5;
+}
+
+interpolationSchemes
+{
+    default         linear;
+}
+
+snGradSchemes
+{
+    default         limited corrected 0.5;
+}
+
+wallDist
+{
+    method          meshWave;
+}
+"""
+
+TEMPLATES["variants/buoyantSimpleFoam/system/fvSchemes"] = foam_header("dictionary", "fvSchemes", "system") + """ddtSchemes
+{
+    default         steadyState;
+}
+
+""" + _BUOY_SCHEMES + END
+
+TEMPLATES["variants/buoyantPimpleFoam/system/fvSchemes"] = foam_header("dictionary", "fvSchemes", "system") + """ddtSchemes
+{
+    default         {{DDT_SCHEME}};
+}
+
+""" + _BUOY_SCHEMES + END
+
+TEMPLATES["variants/buoyantSimpleFoam/system/fvSolution"] = foam_header("dictionary", "fvSolution", "system") + """solvers
+{
+    p_rgh
+    {
+        // kapalı hacimde sistem tekil (referans noktası): GAMG + GaussSeidel, iterasyon sınırlı
+        solver          GAMG;
+        smoother        GaussSeidel;
+        tolerance       1e-7;
+        relTol          0.01;
+        maxIter         200;
+    }
+
+    "(U|h|e|k|omega|epsilon)"
+    {
+        solver          PBiCGStab;
+        preconditioner  DILU;
+        tolerance       1e-9;
+        relTol          0.1;
+    }
+}
+
+SIMPLE
+{
+    momentumPredictor no;
+    nNonOrthogonalCorrectors 0;
+    pRefPoint       {{PREF_POINT}};
+    pRefValue       {{P_OP}};
+
+    residualControl
+    {
+        p_rgh           {{RESIDUAL_P}};
+        U               {{RESIDUAL_U}};
+        h               1e-6;
+        "(k|omega|epsilon)" {{RESIDUAL_U}};
+    }
+}
+
+relaxationFactors
+{
+    fields
+    {
+        rho             1.0;
+        p_rgh           0.7;
+    }
+    equations
+    {
+        U               0.3;
+        h               0.3;
+        "(k|omega|epsilon)" 0.7;
+    }
+}
+""" + END
+
+TEMPLATES["variants/buoyantPimpleFoam/system/fvSolution"] = foam_header("dictionary", "fvSolution", "system") + """solvers
+{
+    "rho.*"
+    {
+        solver          PCG;
+        preconditioner  DIC;
+        tolerance       0;
+        relTol          0;
+    }
+
+    p_rgh
+    {
+        solver          GAMG;
+        smoother        GaussSeidel;
+        tolerance       1e-7;
+        relTol          0.01;
+        maxIter         200;
+    }
+
+    p_rghFinal
+    {
+        $p_rgh;
+        relTol          0;
+    }
+
+    "(U|h|e|k|omega|epsilon)"
+    {
+        solver          PBiCGStab;
+        preconditioner  DILU;
+        tolerance       1e-8;
+        relTol          0.1;
+    }
+
+    "(U|h|e|k|omega|epsilon)Final"
+    {
+        $U;
+        relTol          0;
+    }
+}
+
+PIMPLE
+{
+    momentumPredictor yes;
+    nOuterCorrectors {{N_OUTER}};
+    nCorrectors     2;
+    nNonOrthogonalCorrectors 1;
+    pRefPoint       {{PREF_POINT}};
+    pRefValue       {{P_OP}};
+}
+
+relaxationFactors
+{
+    equations
+    {
+        ".*"            1;
+    }
+}
+""" + END
+
 TEMPLATES["variants/rhoPimpleFoam/system/fvSolution"] = foam_header("dictionary", "fvSolution", "system") + """solvers
 {
     "rho.*"
@@ -1010,6 +1518,13 @@ TEMPLATES["variants/rhoPimpleFoam/system/fvSolution"] = foam_header("dictionary"
     pFinal
     {
         $p;
+        relTol          0;
+    }
+
+    "pcorr.*"
+    {
+        $p;
+        tolerance       1e-3;
         relTol          0;
     }
 
@@ -1036,6 +1551,8 @@ PIMPLE
     pMinFactor      0.1;
     pMaxFactor      2;
     transonic       no;
+    correctPhi      yes;
+    moveMeshOuterCorrectors no;
 }
 
 relaxationFactors
@@ -1183,6 +1700,13 @@ TEMPLATES["variants/pimpleFoam/system/fvSolution"] = foam_header("dictionary", "
         relTol          0;
     }
 
+    "pcorr.*"
+    {
+        $p;
+        tolerance       1e-3;
+        relTol          0;
+    }
+
     "(U|k|omega|epsilon)"
     {
         solver          smoothSolver;
@@ -1203,6 +1727,8 @@ PIMPLE
     nOuterCorrectors {{N_OUTER}};
     nCorrectors     2;
     nNonOrthogonalCorrectors 1;
+    correctPhi      yes;            // kayan ağ (AMI): ağ hareketinden sonra akı düzeltmesi
+    moveMeshOuterCorrectors no;
 }
 
 relaxationFactors
@@ -1325,6 +1851,246 @@ patches
     }
 );
 """ + END
+
+# ----------------------------------------------------------------------------- eşlenik ısı (CHT)
+# Cisim snappy'de 'solid' hücre bölgesi olarak ağlanır, topoSet geri kalanı 'fluid' yapar, splitMeshRegions
+# -cellZonesOnly iki bölgeye ayırır (arayüz: fluid_to_solid / solid_to_fluid, mappedWall). Akışkan sözlükleri
+# kaldırma katmanından (buoyantSimpleFoam) gelir ve cfd.py tarafından <bölge>/ altına taşınır.
+TEMPLATES["snippets/toposet_cht.tmpl"] = """    {
+        name    fluidCells;
+        type    cellSet;
+        action  new;
+        source  zoneToCell;
+        zones   (solid);
+    }
+    {
+        name    fluidCells;
+        type    cellSet;
+        action  invert;
+    }
+    {
+        name    fluid;
+        type    cellZoneSet;
+        action  new;
+        source  setToCellZone;
+        set     fluidCells;
+    }
+"""
+
+TEMPLATES["snippets/cht_interface_t.tmpl"] = """    fluid_to_solid
+    {
+        type            compressible::turbulentTemperatureCoupledBaffleMixed;
+        Tnbr            T;
+        kappaMethod     fluidThermo;
+        value           $internalField;
+    }
+"""
+
+TEMPLATES["snippets/cht_functions.tmpl"] = """    solidSurfaceT
+    {
+        type            surfaceFieldValue;
+        libs            (fieldFunctionObjects);
+        region          fluid;
+        fields          (T);
+        operation       areaAverage;
+        regionType      patch;
+        name            fluid_to_solid;
+        writeFields     false;
+        executeControl  timeStep;
+        writeControl    timeStep;
+        log             false;
+    }
+    solidTmax
+    {
+        type            volFieldValue;
+        libs            (fieldFunctionObjects);
+        region          solid;
+        fields          (T);
+        operation       max;
+        regionType      all;
+        writeFields     false;
+        executeControl  timeStep;
+        writeControl    timeStep;
+        log             false;
+    }
+    solidTavg
+    {
+        type            volFieldValue;
+        libs            (fieldFunctionObjects);
+        region          solid;
+        fields          (T);
+        operation       volAverage;
+        regionType      all;
+        writeFields     false;
+        executeControl  timeStep;
+        writeControl    timeStep;
+        log             false;
+    }
+"""
+
+TEMPLATES["extras/cht/constant/regionProperties"] = foam_header("dictionary", "regionProperties", "constant") + """regions
+(
+    fluid   (fluid)
+    solid   (solid)
+);
+""" + END
+
+TEMPLATES["extras/cht/constant/solid/thermophysicalProperties"] = foam_header(
+    "dictionary", "thermophysicalProperties", "constant/solid") + """// Katı: {{SOLID_LABEL}}
+thermoType
+{
+    type            heSolidThermo;
+    mixture         pureMixture;
+    transport       constIso;
+    thermo          hConst;
+    equationOfState rhoConst;
+    specie          specie;
+    energy          sensibleEnthalpy;
+}
+
+mixture
+{
+    specie
+    {
+        molWeight       50;
+    }
+    transport
+    {
+        kappa           {{SOLID_K}};
+    }
+    thermodynamics
+    {
+        Hf              0;
+        Cp              {{SOLID_CP}};
+    }
+    equationOfState
+    {
+        rho             {{SOLID_RHO}};
+    }
+}
+""" + END
+
+TEMPLATES["extras/cht/system/solid/fvSchemes"] = foam_header("dictionary", "fvSchemes", "system/solid") + """ddtSchemes
+{
+    default         steadyState;
+}
+
+gradSchemes
+{
+    default         Gauss linear;
+}
+
+divSchemes
+{
+    default         none;
+}
+
+laplacianSchemes
+{
+    default         Gauss linear limited corrected 0.33;
+}
+
+interpolationSchemes
+{
+    default         linear;
+}
+
+snGradSchemes
+{
+    default         limited corrected 0.33;
+}
+""" + END
+
+TEMPLATES["extras/cht/system/solid/fvSolution"] = foam_header("dictionary", "fvSolution", "system/solid") + """solvers
+{
+    h
+    {
+        solver          PCG;
+        preconditioner  DIC;
+        tolerance       1e-9;
+        relTol          0.05;
+    }
+}
+
+SIMPLE
+{
+    nNonOrthogonalCorrectors 0;
+}
+
+relaxationFactors
+{
+    equations
+    {
+        h               1;
+    }
+}
+""" + END
+
+TEMPLATES["extras/cht/system/solid/fvOptions"] = foam_header("dictionary", "fvOptions", "system/solid") + """// Katıda üretilen toplam ısı [W] (mutlak, hacme yayılı)
+heatSource
+{
+    type            scalarSemiImplicitSource;
+    active          true;
+    selectionMode   all;
+    volumeMode      absolute;
+    sources
+    {
+        h           ({{SOLID_Q}} 0);
+    }
+}
+""" + END
+
+TEMPLATES["extras/cht/system/fvSchemes"] = foam_header("dictionary", "fvSchemes", "system") + """// Bölge şemaları system/<bölge>/ altındadır.
+ddtSchemes {}
+gradSchemes {}
+divSchemes {}
+laplacianSchemes {}
+interpolationSchemes {}
+snGradSchemes {}
+""" + END
+
+TEMPLATES["extras/cht/system/fvSolution"] = foam_header("dictionary", "fvSolution", "system") + """// Bölge çözücü ayarları system/<bölge>/ altındadır.
+""" + END
+
+TEMPLATES["extras/cht/0.orig/solid/T"] = foam_header("volScalarField", "T", "0/solid") + """dimensions      [0 0 0 1 0 0 0];
+
+internalField   uniform {{T_IN}};
+
+boundaryField
+{
+    solid_to_fluid
+    {
+        type            compressible::turbulentTemperatureCoupledBaffleMixed;
+        Tnbr            T;
+        kappaMethod     solidThermo;
+        value           $internalField;
+    }
+    ".*"
+    {
+        type            zeroGradient;
+    }
+}
+""" + END
+
+TEMPLATES["extras/cht/0.orig/solid/p"] = foam_header("volScalarField", "p", "0/solid") + """dimensions      [1 -1 -2 0 0 0 0];
+
+internalField   uniform {{P_OP}};
+
+boundaryField
+{
+    ".*"
+    {
+        type            calculated;
+        value           $internalField;
+    }
+}
+""" + END
+
+# Kısıt yamaları (cyclicAMI, empty, symmetry ...) tüm alanlarda tipine göre otomatik: kayan ağ AMI1/AMI2 için gerekli.
+for _k in list(TEMPLATES):
+    if "/0.orig/" in f"/{_k}" and "boundaryField\n{\n" in TEMPLATES[_k]:
+        TEMPLATES[_k] = TEMPLATES[_k].replace(
+            "boundaryField\n{\n", 'boundaryField\n{\n    #includeEtc "caseDicts/setConstraintTypes"\n\n', 1)
 
 PLACEHOLDER_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
 

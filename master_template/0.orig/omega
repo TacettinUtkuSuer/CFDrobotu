@@ -18,6 +18,8 @@ internalField   uniform {{OMEGA_INIT}};
 
 boundaryField
 {
+    #includeEtc "caseDicts/setConstraintTypes"
+
     "inlet.*"
     {
         type            turbulentMixingLengthFrequencyInlet;

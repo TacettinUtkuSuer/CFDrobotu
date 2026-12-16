@@ -1,0 +1,48 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| CFD_ENGINE master_template - OpenFOAM ESI v2406                            |
+| setup_tool.py uretir; yer tutucu alanlari core/cfd.py doldurur           |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    location    "constant/solid";
+    object      thermophysicalProperties;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+// Katı: {{SOLID_LABEL}}
+thermoType
+{
+    type            heSolidThermo;
+    mixture         pureMixture;
+    transport       constIso;
+    thermo          hConst;
+    equationOfState rhoConst;
+    specie          specie;
+    energy          sensibleEnthalpy;
+}
+
+mixture
+{
+    specie
+    {
+        molWeight       50;
+    }
+    transport
+    {
+        kappa           {{SOLID_K}};
+    }
+    thermodynamics
+    {
+        Hf              0;
+        Cp              {{SOLID_CP}};
+    }
+    equationOfState
+    {
+        rho             {{SOLID_RHO}};
+    }
+}
+
+// ************************************************************************* //

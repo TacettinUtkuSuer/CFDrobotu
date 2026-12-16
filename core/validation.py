@@ -109,8 +109,22 @@ def taylor_maccoll(mach: float, cone_deg: float, gamma: float = 1.4) -> dict:
 # geometri üretimi (build123d, izole alt süreç)
 # =============================================================================
 GEOMS = {"pipe_lam": "pipe_D10_L200.step", "pipe_turb": "pipe_D20_L800.step", "sphere": "sphere_D50.step",
-         "cone": "cone15_L50.step", "cyl2d": "cylinder_D10_L40.step", "nozzle": "nozzle_AR2_L60.step"}
+         "cone": "cone15_L50.step", "cyl2d": "cylinder_D10_L40.step", "nozzle": "nozzle_AR2_L60.step",
+         "cavity": "cavity_cube_L50.step"}
 CONE_L, CONE_DEG = 50.0, 15.0
+# kübik kavite (diferansiyel ısıtılmış, 3B): L 50 mm, hava, Ra = 1e5 -> sıcak/soğuk duvar farkı
+CAV_L, CAV_RA, CAV_NU_REF = 50.0, 1.0e5, 4.337   # Tric, Labrosse, Betrouni (2000) IJHMT 43; Fusegi (1991) 4.361
+
+
+def cavity_dt(ra: float = CAV_RA) -> float:
+    """Ra = g beta dT L^3 / (nu alpha), beta = 1/T (ideal gaz, 293.15 K, 101325 Pa)."""
+    from core.physics import G0, GASES, R_UNIVERSAL
+    g = GASES["air"]
+    t = 293.15
+    rho = 101325.0 / (R_UNIVERSAL / g["M"] * t)
+    nu = g["mu"] / rho
+    alpha = nu / g["Pr"]
+    return ra * nu * alpha / (G0 / t * (CAV_L * 1e-3) ** 3)
 # yakınsak-ıraksak lüle [mm]: giriş R 10, boğaz R 5, çıkış R 5*sqrt(2) (Ae/At = 2); kosinüs geçişler, paralel çıkış
 NOZ = {"r_in": 10.0, "r_t": 5.0, "r_e": 5.0 * math.sqrt(2.0), "x_c": 10.0, "x_t": 30.0, "x_e": 60.0}
 
@@ -144,7 +158,7 @@ def choked_mass_flow(a_throat: float, p0: float, t0: float, r_gas: float, gamma:
 
 
 def _build_worker(out: str) -> dict:
-    from build123d import Axis, Cone, Cylinder, Polyline, Pos, Rot, Sphere, export_step, make_face, revolve
+    from build123d import Axis, Box, Cone, Cylinder, Polyline, Pos, Rot, Sphere, export_step, make_face, revolve
     o = Path(out)
     o.mkdir(parents=True, exist_ok=True)
 
@@ -153,7 +167,7 @@ def _build_worker(out: str) -> dict:
 
     shapes = {"pipe_lam": cyl_x(5, 200), "pipe_turb": cyl_x(10, 800), "sphere": Sphere(25),
               "cone": Rot(0, -90, 0) * Cone(CONE_L * math.tan(math.radians(CONE_DEG)), 0, CONE_L),
-              "cyl2d": Cylinder(5, 40)}
+              "cyl2d": Cylinder(5, 40), "cavity": Box(CAV_L, CAV_L, CAV_L)}
     xs = [NOZ["x_e"] * i / 80 for i in range(81)]
     prof = [(x, nozzle_radius(x), 0) for x in xs] + [(NOZ["x_e"], 0, 0), (0, 0, 0)]
     shapes["nozzle"] = revolve(make_face(Polyline(*prof, close=True)), Axis.X, 360)
@@ -184,7 +198,8 @@ def _cone_worker(a: dict) -> dict:
     import numpy as np
     import pyvista as pv
     case = Path(a["case"])
-    reader = pv.OpenFOAMReader(str(case / "case.foam"))
+    from core.report import foam_view
+    reader = pv.OpenFOAMReader(str(foam_view(case) / "case.foam"))
     reader.set_active_time_value(reader.time_values[-1])
     reader.disable_all_patch_arrays()
     for nm in reader.patch_array_names:
@@ -273,6 +288,47 @@ def _eval_bc_dp(s, _d):
                  "totalPressure BC"),
             _row("bc_pressure", "sonuç debisi", _m(s, "flow_lpm"), q_ref, 10, "L/dk",
                  "dP = dP_Shah(U) + rho U^2/2 çözümü")]
+
+
+def _eval_cavity(s, _d):
+    return [_row("cavity_ra1e5", "ort. Nusselt (sıcak duvar)", _m(s, "nusselt"), CAV_NU_REF, 10, "",
+                 "3B kübik kavite Ra=1e5, Pr=0.71 (Tric 2000: 4.337; Fusegi 1991: 4.361), laminer, buoyantSimpleFoam"),
+            _row("cavity_ra1e5", "enerji dengesi Nu_soğuk / Nu_sıcak", _m(s, "nusselt_cold"), _m(s, "nusselt"), 3, "",
+                 "kapalı hacim: sıcak duvardan giren ısı soğuk duvardan çıkar")]
+
+
+def vof_dp_ref(v_liquid: float, l_m: float = CAV_L * 1e-3) -> float:
+    """Kapalı kutuda durgun su/hava: alt - üst duvar ortalama basınç farkı (hidrostatik, gerçek ilk sıvı hacminden)."""
+    from core.physics import G0, VOF_PHASES
+    h = v_liquid / (l_m * l_m)
+    return G0 * (VOF_PHASES["water"]["rho"] * h + VOF_PHASES["air"]["rho"] * (l_m - h))
+
+
+def _eval_vof(s, _d):
+    wp = _m(s, "wall_p_avg_pa") or {}
+    v0, v1 = _m(s, "liquid_volume_start_m3"), _m(s, "liquid_volume_m3")
+    dp = (wp["wall_mz"] - wp["wall_pz"]) if "wall_mz" in wp and "wall_pz" in wp else None
+    ref = vof_dp_ref(v0) if v0 else None
+    return [_row("vof_hydrostatic", "alt - üst duvar basınç farkı", dp, ref, 2, "Pa",
+                 "durgun su/hava (interFoam): dp = g (rho_su h + rho_hava (L - h)), h = V_sıvı / A"),
+            _row("vof_hydrostatic", "sıvı hacmi korunumu", v1, v0, 0.5, "m3",
+                 "kapalı kutu: toplam alpha.water integrali sabit kalmalı")]
+
+
+# eşlenik ısı: D 50 mm alüminyum küre, Re 100 hava akışında, içte 0.25 W üretim
+CHT_Q = 0.25
+
+
+def whitaker_nu(re_: float, pr: float = 0.71) -> float:
+    """Küre zorlanmış taşınım, Whitaker (1972): Nu = 2 + (0.4 Re^0.5 + 0.06 Re^(2/3)) Pr^0.4 (viskozite oranı ~1)."""
+    return 2.0 + (0.4 * re_ ** 0.5 + 0.06 * re_ ** (2.0 / 3.0)) * pr ** 0.4
+
+
+def _eval_cht(s, _d):
+    return [_row("cht_sphere", "arayüz ısısı = katı kaynağı", abs(_m(s, "heat_interface_w") or 0) or None, CHT_Q, 3,
+                 "W", "eşlenik enerji dengesi: katıda üretilen ısı arayüzden akışkana geçer"),
+            _row("cht_sphere", "cisim Nusselt (yüzey ort. T)", _m(s, "nusselt_body"), whitaker_nu(SPH_RE), 15, "",
+                 f"Whitaker (1972) küre korelasyonu Re = {SPH_RE:g} (korelasyon belirsizliği ~%10-15)")]
 
 
 def _eval_heat(s, _d):
@@ -392,6 +448,13 @@ def _eval_rs(s, _d):
                  f"Stokes: T = 8 pi mu R^3 Omega, Re_dönme = {RS['re']:g}; MRF bölgesi + duvar dönüşü")]
 
 
+def _eval_rs_ami(s, _d):
+    ref = rotating_sphere_torque(AIR_RHO * RS["nu"], RS["R"], RS["omega"])
+    t = _m(s, "torque_nm")
+    return [_row("rotating_sphere_ami", "küre torku |T| (kayan ağ)", abs(t) if t is not None else None, ref, 8,
+                 "N m", "Stokes: T = 8 pi mu R^3 Omega; AMI kayan ağ (solidBody rotatingMotion), son yarı ortalaması")]
+
+
 def cases() -> list[dict]:
     """Her vaka: ad, kısa açıklama, RunConfig alanları, değerlendirici, hızlı pakette mi."""
     base = {"fluid": "air", "iters": 1000, "timeout": 900.0}
@@ -415,6 +478,18 @@ def cases() -> list[dict]:
         {"name": "cone_mach2", "quick": False, "eval": _eval_cone,
          "cfg": {**base, "source": geom("cone"), "vel": None, "mach": 2.0, "flow": "external", "model": "highmach",
                  "turb": "inviscid", "quality": "medium", "timeout": 1800.0}},
+        {"name": "cavity_ra1e5", "quick": False, "eval": _eval_cavity,
+         "cfg": {**base, "source": geom("cavity"), "flow": "closed", "vel": None, "bc": "none", "gravity": "-z",
+                 "wall_t_map": f"-x={293.15 + cavity_dt() / 2:.4f},+x={293.15 - cavity_dt() / 2:.4f}",
+                 "turb": "laminar", "quality": "medium", "iters": 3000, "timeout": 1800}},
+        {"name": "vof_hydrostatic", "quick": False, "eval": _eval_vof,
+         "cfg": {**base, "source": geom("cavity"), "flow": "closed", "vel": None, "bc": "none", "gravity": "-z",
+                 "vof": f"box={-CAV_L},{-CAV_L},{-CAV_L},{CAV_L},{CAV_L},0", "turb": "laminar", "quality": "fast",
+                 "transient": True, "end_time": 0.2, "timeout": 1800}},
+        {"name": "cht_sphere", "quick": False, "eval": _eval_cht,
+         "cfg": {**base, "source": geom("sphere"), "vel": SPH_RE * AIR_NU / 0.05, "flow": "external",
+                 "turb": "laminar", "quality": "medium", "solid": "aluminum", "solid_q": CHT_Q, "iters": 2500,
+                 "timeout": 2400.0}},
         {"name": "pipe_rough", "quick": False, "eval": _eval_rough,
          "cfg": {**base, "source": geom("pipe_turb"), "vel": 15.0, "turb": "kEpsilon", "quality": "medium",
                  "roughness": ROUGH_KS}},
@@ -436,6 +511,10 @@ def cases() -> list[dict]:
          "cfg": {**base, "source": geom("cyl2d"), "vel": 100 * AIR_NU / 0.01, "flow": "external", "turb": "laminar",
                  "quality": "medium", "transient": True, "end_time": 120 * 0.01 / (100 * AIR_NU / 0.01),
                  "quasi2d": True, "flow_dir": "+x", "timeout": 2400.0}},
+        {"name": "rotating_sphere_ami", "quick": False, "eval": _eval_rs_ami,
+         "cfg": {**base, "source": geom("sphere"), "vel": 1e-4, "flow": "external", "turb": "laminar",
+                 "quality": "medium", "nu": RS["nu"], "rho": AIR_RHO, "rot_rpm": RS["rpm"], "rot_axis": "z",
+                 "rot_mode": "ami", "transient": True, "end_time": 15.0, "timeout": 1800}},
         {"name": "rotating_sphere", "quick": False, "eval": _eval_rs,
          "cfg": {**base, "source": geom("sphere"), "vel": 1e-4, "flow": "external", "turb": "laminar",
                  "quality": "medium", "nu": RS["nu"], "rho": AIR_RHO, "rot_rpm": RS["rpm"], "rot_axis": "z",

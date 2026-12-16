@@ -20,6 +20,8 @@ internalField   uniform {{P_INIT}};
 
 boundaryField
 {
+    #includeEtc "caseDicts/setConstraintTypes"
+
     "inlet.*"
     {
 {{P_INLET_BC}}
