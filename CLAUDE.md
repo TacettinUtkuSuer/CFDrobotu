@@ -57,6 +57,36 @@ Her `CODE` gorevinde:
 - Turkce karakter: tum kullaniciya donuk metin UTF-8 Turkce; ui.parse_progress Turkce karakteri ASCII'ye katlayip
   karsilastirir (eski loglar da calisir). compose: PYTHONIOENCODING/PYTHONUTF8; cfd.bat chcp 65001.
 
+- Fizik katmani (core/physics.py, Faz 8): model -> cozucu: incompressible simpleFoam/pimpleFoam, compressible
+  rhoSimpleFoam/rhoPimpleFoam (heRhoThermo, perfectGas; su rhoConst), highmach rhoCentralFoam (hePsiThermo, daima
+  transient). Sablon katmanlari: master_template -> variants/compressible -> variants/<app> -> extras/ (MRF:
+  MRFProperties, topoSetDict, createPatchDict). compressible'da transportProperties silinir; incompressible'da T/alphat/
+  thermophysicalProperties silinir. Sinir kosulu {{U_INLET_BC}}/{{P_OUTLET_BC}} vb. ile; cikis basinci tam yama adiyla
+  yazilir (regex'ten oncelikli). compressible p MUTLAK, raporda gosterge = p - p_op; phi kg/s.
+- rhoCentralFoam keskin kosede negatif T/FPE verir: gradSchemes `cellLimited Gauss linear 1` sart. highmach dis tunel
+  kisa (1L/4L/2L) -> locationInMesh plan'da hesaplanir (CAD noktasi tunel disina dusebilir).
+- wallHeatFlux FO: executeControl timeStep + writeControl writeTime (timeStep yazimi her adimda klasor acar).
+- Zamana bagli: degerler fieldAverage ile son yarinin ortalamasi (highmach son %10); Strouhal = Cl FFT (Hann +
+  parabolik tepe). quasi-2D: aciklik 0.5 D, kayma tunel duvarlari, Aref = D x aciklik.
+- MRF: bolge snappyHexMesh'te searchableCylinder 'rotorZone' (faceZone+cellZone rotor, cellZoneInside) ile UYUMLU
+  uretilir. topoSet cylinderToCell KULLANILMAZ: merdiven sinir MRF bagil akisinda sahte kaynak -> dönen küre torku
+  -%10 (medium) / -%55 (fine); uyumlu bolgeyle -%3. topoSet yalnizca zoneToCell + rotor icindeki duvar yuzleri ->
+  createPatch body_rotor/wall_rotor. Tork = forces_rotor moment'inin eksene izdusumu, mil gucu = -T w.
+  highmach + MRF yasak (BAD_OPTION).
+- forces moment.dat/force.dat (v2406) sutunlari BOSLUKLA ayrilir (baslik sekme gruplari icinde): parse_dat boler.
+- Halka biçimli agiz (es eksenli boru): alan merkezi katinin disinda -> giris yonu testi agiz yuzeyindeki medyan
+  uzaklikli ucgen merkeziyle yapilir. Halka uclu parca extract_fluid=auto'da cidarli sanilabilir (FLUID_EXTRACTED
+  notu) -> akiskan halka ise --extract-fluid off.
+- Zamana bagli GAZ akisi (rhoPimpleFoam) cikisi waveTransmissive olmali: sabit p cikis + sabit U giris sonumsuz akustik
+  rezonator -> p pMin'e, T 4 K'e, FPE. Siviya (psi=0) uygulanmaz. Kararli rhoSimpleFoam ilk ~30 iterasyonda 'sum
+  local' > 1 verip toparlanir: bekci sureklilik esigi ilk 90 satirda 1e3, sonra 1.
+- Alt-kritik kure (Re ~1e4-1e5) RANS ile dogrulanmaz (kOmegaSST Cd 0.22 / deney 0.47): validate kuresi Re 100 laminer.
+- Hash uyumu: yeni RunConfig alanlari varsayilan degerdeyse imzadan atilir (HASH_DEFAULTS) -> eski onbellek gecerli.
+  run_one cfg.model'i (auto -> gercek model) hash HESAPLANDIKTAN sonra yazar.
+- mesh-study: mesh_scale taban hucreyi 1.96/1.4/1.0 kat olcekler (seviyeler sabit); GCI Celik 2008, r hucre
+  sayisindan (dim parametresi). validate: geometriler geometries/_validation/ (alt surec build123d, gitignore).
+- ui/components.py kart ikon sinifi `ic` (Turkce ceviride `iç` olmustu -> CSS kirilmisti; ASCII kalmali).
+
 ## Faz ilerleme tablosu
 | Faz | Icerik | Durum |
 |-----|--------|-------|
@@ -68,3 +98,4 @@ Her `CODE` gorevinde:
 | 5  | 3B onizleme, --extract-fluid (cidarli parca), 3B sonuc goruntuleyici, export3d | TAMAM |
 | 6  | Koyu profesyonel arayuz (grafit + petrol, Inter/JetBrains Mono gomulu, ui/) | TAMAM |
 | 7  | --simplify (dis/radyus/pah/delik), paralel opt/sweep, paralel snappy, uyarlanir cekirdek, tam Turkce | TAMAM |
+| 8  | Sinir kosullari (debi/dP/cikis p), sikistirilabilir ideal gaz + isi, yuksek Mach, zamana bagli, MRF, --mesh-study GCI, validate | TAMAM |

@@ -43,7 +43,14 @@ class TestWatchdog(unittest.TestCase):
         self.assertIn("NaN", self.w("smoothSolver:  Solving for Ux, Initial residual = nan, Final residual = nan"))
 
     def test_continuity_blowup(self):
-        self.assertIn("süreklilik", self.w("time step continuity errors : sum local = 12.5, global = 1, cumulative = 3"))
+        line = "time step continuity errors : sum local = %s, global = 1, cumulative = 3"
+        # başlangıçta (ilk ~30 iterasyon) büyük süreklilik hatası doğal: sıkıştırılabilir çözücü toparlanır
+        self.assertIsNone(self.w(line % "3.2"))
+        self.assertIn("süreklilik", self.w(line % "5e3"))
+        self.assertIn("ıraksama", self.w(line % "nan"))
+        for _ in range(100):
+            self.w(line % "0.001")
+        self.assertIn("süreklilik", self.w(line % "12.5"))
         self.assertIsNone(self.w("time step continuity errors : sum local = 0.0019, global = -4e-06, cumulative = 0"))
 
     def test_velocity_blowup(self):

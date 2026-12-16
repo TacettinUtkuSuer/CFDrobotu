@@ -1,0 +1,11 @@
+    fieldAverage
+    {
+        type            fieldAverage;
+        libs            (fieldFunctionObjects);
+        timeStart       {{AVG_START}};
+        writeControl    writeTime;
+        fields
+        (
+{{AVG_FIELDS}}
+        );
+    }

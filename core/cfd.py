@@ -1,5 +1,6 @@
-"""CFD çalıştırma motoru: PID kilidi, /tmp hızlı koşum, ağ bütçesi, checkMesh denetimi,
-potentialFoam + simpleFoam ıraksama bekçisi, sert zaman aşımları, MPI yedeği, disk temizliği, SHA256 önbellek.
+"""CFD çalıştırma motoru: PID kilidi, /tmp hızlı koşum, ağ bütçesi, checkMesh denetimi, çözücü seçimi
+(simpleFoam | pimpleFoam | rhoSimpleFoam | rhoPimpleFoam | rhoCentralFoam, MRF), ıraksama bekçisi, sert zaman
+aşımları, MPI yedeği, disk temizliği, SHA256 önbellek.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from pathlib import Path
 
 from core import (ACTIVE_PROCS, check_stop, LOCK_FILE, RUNS_DIR, TEMPLATE_DIR, WORK_ROOT, CFDError,
                   kill_process_group)
+from core import physics as PH
 
 # ----------------------------------------------------------------------------- sabitler
 QUALITY = {
@@ -28,7 +30,7 @@ QUALITY = {
     "fine":   {"bg": 75000, "lv": (3, 4), "layers": True, "n_dh": 24, "n_ext": 30, "çap": 450_000},
 }
 FLUIDS = {"air": {"rho": 1.2, "nu": 1.5e-5}, "water": {"rho": 998.0, "nu": 1.0e-6}}
-TURB_MODELS = ("kOmegaSST", "kEpsilon", "laminar")
+TURB_MODELS = ("kOmegaSST", "kEpsilon", "laminar", "inviscid")
 BASE_TIMEOUT = {"CAD": 30.0, "MESH": 180.0, "SOLVER": 300.0}
 SKEW_MAX, NONORTH_MAX = 8.0, 85.0
 STALL_SECONDS = 120.0
@@ -42,7 +44,7 @@ FACE_KEYS = ("XMIN", "XMAX", "YMIN", "YMAX", "ZMIN", "ZMAX")
 @dataclass
 class RunConfig:
     source: str
-    vel: float
+    vel: float | None = None
     flow: str = "internal"
     flow_dir: str = "+x"
     fluid: str = "air"
@@ -66,12 +68,46 @@ class RunConfig:
     simplify: str = "auto"
     simplify_size: float | None = None
     mesh_parallel: str = "auto"
+    # --- faz 8: model, sınır koşulları, ısıl, zamana bağlı, dönen bölge, ağ çalışması
+    model: str = "incompressible"      # incompressible | compressible | highmach | auto
+    bc: str = "velocity"               # velocity | flow_rate | pressure
+    flow_rate: float | None = None     # SI: m3/s (vol) veya kg/s (mass)
+    flow_rate_kind: str = "vol"
+    dp: float | None = None            # Pa (giriş - çıkış)
+    dp_type: str = "total"             # total | static
+    outlet_p: str = ""                 # "150" veya "outlet_1=200,outlet_2=0" [Pa gösterge]
+    t_in: float = 293.15               # K
+    p_op: float = 101325.0             # Pa mutlak (çalışma / çıkış basıncı)
+    wall_t: float | None = None        # K
+    wall_q: float | None = None        # W/m2 (pozitif: akışkana ısı)
+    gas_mw: float | None = None
+    gas_cp: float | None = None
+    gas_mu: float | None = None
+    gas_pr: float | None = None
+    transient: bool = False
+    end_time: float | None = None      # s (None: otomatik)
+    max_co: float | None = None
+    rot_rpm: float | None = None
+    rot_axis: str | None = None
+    rot_origin: str | None = None      # model birimi
+    rot_radius: float | None = None    # model birimi
+    rot_length: float | None = None    # model birimi
+    quasi2d: bool = False
+    mesh_scale: float = 1.0
 
     def resolved_rho(self) -> float:
-        return float(self.rho if self.rho is not None else FLUIDS[self.fluid]["rho"])
+        if self.rho is not None:
+            return float(self.rho)
+        if self.fluid in FLUIDS and self.model == "incompressible":
+            return float(FLUIDS[self.fluid]["rho"])
+        return float(PH.gas_props(self)["rho"])
 
     def resolved_nu(self) -> float:
-        return float(self.nu if self.nu is not None else FLUIDS[self.fluid]["nu"])
+        if self.nu is not None:
+            return float(self.nu)
+        if self.fluid in FLUIDS and self.model == "incompressible":
+            return float(FLUIDS[self.fluid]["nu"])
+        return float(PH.gas_props(self)["mu"]) / self.resolved_rho()
 
     def stage_timeout(self, stage: str) -> float:
         """--timeout çözücü süresidir; CAD ve Mesh aynı oranda ölçeklenir (CAD en az 30 sn)."""
@@ -159,13 +195,22 @@ def _normalized_geometry_bytes(path: Path) -> bytes:
     return h.digest()
 
 
+HASH_DEFAULTS = (("extract_fluid", "auto"), ("simplify", "auto"), ("simplify_size", None),
+                 ("model", "incompressible"), ("bc", "velocity"), ("flow_rate", None), ("flow_rate_kind", "vol"),
+                 ("dp", None), ("dp_type", "total"), ("outlet_p", ""), ("t_in", 293.15), ("p_op", 101325.0),
+                 ("wall_t", None), ("wall_q", None), ("gas_mw", None), ("gas_cp", None), ("gas_mu", None),
+                 ("gas_pr", None), ("transient", False), ("end_time", None), ("max_co", None), ("rot_rpm", None),
+                 ("rot_axis", None), ("rot_origin", None), ("rot_radius", None), ("rot_length", None),
+                 ("quasi2d", False), ("mesh_scale", 1.0))
+
+
 def run_hash(cfg: RunConfig) -> str:
     p = asdict(cfg)
     for k in ("source", "name", "keep_mesh", "param_value", "mode", "force", "cores", "timeout"):
         p.pop(k, None)
     p["rho"], p["nu"] = cfg.resolved_rho(), cfg.resolved_nu()
     p.pop("mesh_parallel", None)  # yürütme ayrıntısı (çekirdek sayısı gibi)
-    for k, default in (("extract_fluid", "auto"), ("simplify", "auto"), ("simplify_size", None)):
+    for k, default in HASH_DEFAULTS:
         if p.get(k) == default:
             p.pop(k)  # varsayılan: eski önbellek imzaları geçerli kalır
     h = hashlib.sha256(_normalized_geometry_bytes(Path(cfg.source)))
@@ -396,21 +441,49 @@ def plan_mesh(meta: dict, cfg: RunConfig) -> dict:
     extra_geom: list[str] = []
     names = {}
 
+    aref, lref, st_len = meta.get("aref_m2"), meta.get("lref_m"), None
     if cfg.flow == "external":
         L = max(ext)
         d = meta["flow_dir"]
         ax = max(range(3), key=lambda i: abs(d[i]))
         sgn = 1 if d[ax] > 0 else -1
+        cross = [i for i in range(3) if i != ax]
+        lift_ax = 2 if ax != 2 else 1
+        st_len = ext[lift_ax]  # Strouhal boyu: kaldırma yönündeki cisim boyu
+        span_ax = None
+        prof = PH.solver_profile(cfg, meta)
+        if cfg.quasi2d:
+            # yarı-2B: en uzun dik eksen açıklık yönüdür; tünel o yönde cismin içinde biter (kaygan duvar)
+            span_ax = max(cross, key=lambda i: ext[i])
+            lift_ax = next(i for i in cross if i != span_ax)
+            L = max(ext[ax], ext[lift_ax])
+            up, down, side = 5 * L, 15 * L, 8 * L
+            st_len = ext[lift_ax]
+        elif prof["highmach"]:
+            up, down, side = 1.0 * L, 4 * L, 2 * L  # süpersonikte bozulma yukarı akmaz: küçük tünel
+        else:
+            up, down, side = 3 * L, 8 * L, 3 * L
         lo, hi = [], []
         for i in range(3):
             if i == ax:
-                up, down = 3 * L, 8 * L
                 if sgn > 0:
                     lo.append(bmin[i] - up), hi.append(bmax[i] + down)
                 else:
                     lo.append(bmin[i] - down), hi.append(bmax[i] + up)
+            elif i == span_ax:
+                c0 = (bmin[i] + bmax[i]) / 2
+                span = min(0.5 * ext[lift_ax], 0.9 * ext[i])
+                lo.append(c0 - span / 2), hi.append(c0 + span / 2)
             else:
-                lo.append(bmin[i] - 3 * L), hi.append(bmax[i] + 3 * L)
+                lo.append(bmin[i] - side), hi.append(bmax[i] + side)
+        # tünel içinde, cismin yukarı akışında güvenli nokta (küçültülmüş tünelde CAD noktası dışarıda kalabilir)
+        loc = [(bmin[i] + bmax[i]) / 2 + (1.37e-5, 2.11e-5, 1.73e-5)[i] for i in range(3)]
+        loc[ax] = (bmin[ax] - 0.5 * up) if sgn > 0 else (bmax[ax] + 0.5 * up)
+        if span_ax is not None:
+            span = hi[span_ax] - lo[span_ax]
+            aref, lref = ext[lift_ax] * span, ext[lift_ax]
+            warnings.append(f"QUASI_2D: açıklık ekseni {'xyz'[span_ax]}, tünel kalınlığı {span * 1e3:.3g} mm "
+                            f"(kaygan yan duvar); Aref = D x açıklık = {aref * 1e4:.4g} cm2.")
         size = [hi[i] - lo[i] for i in range(3)]
         vbox = size[0] * size[1] * size[2]
         d0 = (vbox / q["bg"]) ** (1 / 3)
@@ -423,15 +496,21 @@ def plan_mesh(meta: dict, cfg: RunConfig) -> dict:
         for i in range(3):
             if i == ax:
                 a, b = (bmin[i] - 0.5 * L, bmax[i] + 3 * L) if sgn > 0 else (bmin[i] - 3 * L, bmax[i] + 0.5 * L)
+            elif i == span_ax:
+                a, b = lo[i] - d0, hi[i] + d0
             else:
                 a, b = bmin[i] - 0.6 * L, bmax[i] + 0.6 * L
             wlo.append(a), whi.append(b)
         wake_level = max(1, lmin - 1)
 
+        surf_area = meta["surface_area_m2"]
+        if span_ax is not None:  # cismin yalnızca tünel içindeki kısmı ağlanır
+            surf_area *= (hi[span_ax] - lo[span_ax]) / max(ext[span_ax], 1e-30)
+
         def estimate(lmx, lmn, wl):
-            wv = math.prod(whi[i] - wlo[i] for i in range(3))
+            wv = math.prod(min(whi[i], hi[i]) - max(wlo[i], lo[i]) for i in range(3))
             return 0.9 * (q["bg"] + wv / (d0 / 2 ** wl) ** 3
-                          + 3 * meta["surface_area_m2"] / (d0 / 2 ** lmx) ** 2)
+                          + 3 * surf_area / (d0 / 2 ** lmx) ** 2)
         while estimate(lmax, lmin, wake_level) > q["çap"] and lmax > lmax_def:
             lmax -= 1
             lmin = max(lmin_def, lmax - 1)
@@ -489,58 +568,111 @@ def plan_mesh(meta: dict, cfg: RunConfig) -> dict:
             warnings.append(f"MESH_RESOLUTION: Dh başına ~{dh/resolved:.1f} hücre (hedef {q['n_dh']}); "
                             "daha ince kalite (--quality fine) önerilir.")
 
-    n = [max(3, round(size[i] / d0)) for i in range(3)]
+    ms = float(getattr(cfg, "mesh_scale", 1.0) or 1.0)
+    if ms != 1.0:  # ağ bağımsızlığı: tüm hücreler aynı oranla ölçeklenir (seviyeler sabit -> düzgün oran r)
+        d0 *= ms
+        est /= ms ** 3
+    n = [max(1 if cfg.quasi2d else 3, round(size[i] / d0)) for i in range(3)]
     return {"lo": lo, "hi": hi, "n": n, "d0": d0, "lmin": lmin, "lmax": lmax, "names": names,
             "refine_regions": refine_regions, "extra_geom": extra_geom, "estimate": int(est),
-            "layers": q["layers"], "warnings": warnings}
+            "layers": q["layers"], "warnings": warnings, "aref_m2": aref, "lref_m": lref, "st_len_m": st_len,
+            "mesh_scale": ms, "lift_ax": lift_ax if cfg.flow == "external" else None,
+            "location_in_mesh": loc if cfg.flow == "external" else meta["location_in_mesh"]}
 
 
 # ----------------------------------------------------------------------------- vaka kurulumu
-def physics_values(meta: dict, cfg: RunConfig) -> dict:
+def physics_values(meta: dict, cfg: RunConfig, plan: dict | None = None) -> dict:
+    prof = PH.solver_profile(cfg, meta)
+    g = prof["gas"]
     rho, nu = cfg.resolved_rho(), cfg.resolved_nu()
-    U = float(cfg.vel)
+    U = prof["u_ref"]
     if cfg.flow == "external":
         u_vec = [U * c for c in meta["flow_dir"]]
         intensity, mix = 0.01, 0.07 * meta["lref_m"]
-        char = meta["lref_m"]
+        char = (plan or {}).get("lref_m") or meta["lref_m"]
         u_init = vec(u_vec)
     else:
         u_vec = [U * c for c in meta["inlet_inward"]]
         intensity, mix = 0.05, 0.07 * meta["dh_m"]
         char = meta["dh_m"]
         u_init = "(0 0 0)"
-    k = 1.5 * (U * intensity) ** 2
+    k = max(1.5 * (U * intensity) ** 2, 1e-10)
     cmu = 0.09
     omega = math.sqrt(k) / (cmu ** 0.25 * mix)
     eps = cmu ** 0.75 * k ** 1.5 / mix
-    laminar = cfg.turb == "laminar"
-    return {"U_INLET": vec(u_vec), "U_INIT": u_init, "K_INIT": f"{k:.6g}", "OMEGA_INIT": f"{omega:.6g}",
+    laminar = cfg.turb in ("laminar", "inviscid")
+    vals = {"U_INLET": vec(u_vec), "U_INIT": u_init, "K_INIT": f"{k:.6g}", "OMEGA_INIT": f"{omega:.6g}",
             "EPSILON_INIT": f"{eps:.6g}", "TURB_INTENSITY": intensity, "MIX_LENGTH": f"{mix:.6g}",
             "NUT_WALL": "calculated" if laminar else "nutkWallFunction", "NU": f"{nu:.6g}", "RHO": f"{rho:.6g}",
-            "SIMULATION_TYPE": "laminar" if laminar else "RAS", "RAS_MODEL": "kOmegaSST" if laminar else cfg.turb,
-            "reynolds": U * char / nu, "u_vec": u_vec}
+            "SIMULATION_TYPE": "laminar" if laminar else "RAS",
+            "RAS_MODEL": "kOmegaSST" if laminar else cfg.turb,
+            "reynolds": U * char / nu if nu > 0 else float("inf"), "u_vec": u_vec, "u_ref": U,
+            "mach": prof["mach"], "prof": prof}
+    vals.update(PH.boundary_values(meta, cfg, prof, u_vec, plan))
+    return vals
+
+
+def _render_tree(src_root: Path, dst_root: Path, values: dict) -> None:
+    for sub in ("0.orig", "constant", "system"):
+        base = src_root / sub
+        if not base.exists():
+            continue
+        for src in base.rglob("*"):
+            if src.is_dir() or src.name.startswith("."):
+                continue
+            dst = dst_root / sub / src.relative_to(base)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(render(src.read_text(), values), encoding="utf-8", newline="\n")
+
+
+def _rotor_geometry(rot: dict) -> str:
+    return (f"    rotorZone\n    {{\n        type    searchableCylinder;\n        point1  {rot['ROT_P1']};\n"
+            f"        point2  {rot['ROT_P2']};\n        radius  {rot['ROT_RADIUS']};\n    }}")
+
+
+def _rotor_surface(plan: dict) -> str:
+    """MRF bölgesi: silindir yüzeyi iç faceZone + içi cellZone 'rotor' (yüzler silindire oturur)."""
+    lv = max(int(plan["lmin"]) - 1, 1)
+    return (f"        rotorZone\n        {{\n            level ({lv} {lv});\n            faceZone rotor;\n"
+            f"            cellZone rotor;\n            cellZoneInside inside;\n        }}")
 
 
 def setup_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, add_layers: bool) -> dict:
-    """master_template/ -> çalışma klasörü; tüm {{...}} alanları doldurulur."""
-    phys = physics_values(meta, cfg)
+    """master_template/ -> çalışma klasörü; çözücü katmanı (variants/<grup>) üstüne kopyalanır,
+    tüm {{...}} alanları doldurulur."""
+    phys = physics_values(meta, cfg, plan)
+    prof = phys["prof"]
     tpl = TEMPLATE_DIR
     snip = {p.stem: p.read_text() for p in (tpl / "snippets").glob("*.tmpl")}
-    patch_fo = "\n".join(render(snip["patch_functions"], {"PATCH": p})
+    fo = PH.function_object_values(cfg, prof, cfg.resolved_rho())
+    patch_fo = "\n".join(render(snip["patch_functions"], {"PATCH": p, **fo})
                          for p in ([*meta["patches"]] if cfg.flow == "internal" else ["inlet", "outlet"])
                          if p.startswith(("inlet", "outlet")))
     extra = []
-    if cfg.turb != "laminar":
+    if cfg.turb not in ("laminar", "inviscid"):
         extra.append(snip["yplus"])
     if cfg.flow == "external":
         d = meta["flow_dir"]
         ax = max(range(3), key=lambda i: abs(d[i]))
-        lift = [0, 0, 1] if ax != 2 else [0, 1, 0]
+        lift = [0.0, 0.0, 0.0]
+        lift[plan.get("lift_ax") if plan.get("lift_ax") is not None else (2 if ax != 2 else 1)] = 1.0
         pitch = [lift[1] * d[2] - lift[2] * d[1], lift[2] * d[0] - lift[0] * d[2], lift[0] * d[1] - lift[1] * d[0]]
         extra.append(render(snip["forcecoeffs"], {
-            "RHO": phys["RHO"], "U_MAG": f"{cfg.vel:.9g}", "LREF": f"{meta['lref_m']:.9g}",
-            "AREF": f"{meta['aref_m2']:.9g}", "COFR": vec(meta["body_center"]), "DRAG_DIR": vec(d),
-            "LIFT_DIR": vec(lift), "PITCH_AXIS": vec(pitch)}))
+            **fo, "U_MAG": f"{phys['u_ref']:.9g}", "LREF": f"{plan.get('lref_m') or meta['lref_m']:.9g}",
+            "AREF": f"{plan.get('aref_m2') or meta['aref_m2']:.9g}", "COFR": vec(meta["body_center"]),
+            "DRAG_DIR": vec(d), "LIFT_DIR": vec(lift), "PITCH_AXIS": vec(pitch)}))
+    if prof["compressible"]:
+        extra.append(snip["mach"])
+        extra.append(snip["wallheat"])
+    rot = PH.rotor_values(meta, cfg, plan) if prof["rotating"] else {}
+    if rot:
+        extra.append(render(snip["forces_rotor"], {**fo, **rot}))
+    tv = PH.time_values(meta, cfg, prof, plan)
+    if prof["transient"]:
+        avg = ["U", "p"] + (["T"] if prof["compressible"] else [])
+        extra.append(render(snip["fieldaverage"], {
+            "AVG_START": f"{tv['end_time'] * 0.5:.6g}",
+            "AVG_FIELDS": "\n".join(f"            {f} {{ mean on; prime2Mean off; base time; }}" for f in avg)}))
 
     regions = [p for p in meta["patches"]]
     geom_regions = "\n".join(f"            {r} {{ name {r}; }}" for r in regions)
@@ -550,7 +682,7 @@ def setup_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, a
         f"                }}" for r in regions)
     lo, hi, n = plan["lo"], plan["hi"], plan["n"]
     values = {
-        "END_TIME": int(cfg.iters), "WRITE_INTERVAL": max(int(cfg.iters), 1),
+        "APPLICATION": prof["app"], **{k: v for k, v in tv.items() if k.isupper()}, **fo,
         "PATCH_FUNCTIONS": patch_fo, "EXTRA_FUNCTIONS": "\n".join(extra),
         "RESIDUAL_P": "1e-4", "RESIDUAL_U": "1e-4",
         "XMIN": f"{lo[0]:.9g}", "YMIN": f"{lo[1]:.9g}", "ZMIN": f"{lo[2]:.9g}",
@@ -562,20 +694,30 @@ def setup_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, a
         "GEOMETRY_REGIONS": geom_regions, "SURFACE_REGIONS": surf_regions,
         "SURF_MIN": plan["lmin"], "SURF_MAX": plan["lmax"],
         "REFINEMENT_REGIONS": "\n".join(plan["refine_regions"]),
-        "EXTRA_GEOMETRY": "\n".join(plan["extra_geom"]),
-        "LOCATION_IN_MESH": vec(meta["location_in_mesh"]),
+        "EXTRA_GEOMETRY": "\n".join(plan["extra_geom"] + ([_rotor_geometry(rot)] if rot else [])),
+        "EXTRA_SURFACES": _rotor_surface(plan) if rot else "",
+        "LOCATION_IN_MESH": vec(plan.get("location_in_mesh") or meta["location_in_mesh"]),
         "ADD_LAYERS": "true" if add_layers else "false",
         "MAX_LOCAL_CELLS": 2_000_000, "MAX_GLOBAL_CELLS": 4_000_000, "N_CORES": cores,
         **{k: v for k, v in phys.items() if k.isupper()},
+        **{k: v for k, v in rot.items() if k.isupper()},
     }
-    for sub in ("0.orig", "constant", "system"):
-        for src in (tpl / sub).rglob("*"):
-            if src.is_dir() or src.name.startswith("."):
-                continue
-            dst = case / sub / src.relative_to(tpl / sub)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_text(render(src.read_text(), values), encoding="utf-8", newline="\n")
+    _render_tree(tpl, case, values)
+    for layer in prof["overlays"]:
+        _render_tree(tpl / "variants" / layer, case, values)
+    if prof["compressible"]:
+        (case / "constant" / "transportProperties").unlink(missing_ok=True)
+    else:
+        for f in ("0.orig/T", "0.orig/alphat", "constant/thermophysicalProperties"):
+            (case / f).unlink(missing_ok=True)
+    if rot:
+        _render_tree(tpl / "extras", case, values)
+    else:
+        for f in ("constant/MRFProperties", "system/topoSetDict", "system/createPatchDict"):
+            (case / f).unlink(missing_ok=True)
     (case / "case.foam").touch()
+    phys["time"] = tv
+    phys["rotor"] = rot
     return phys
 
 
@@ -610,11 +752,26 @@ def read_boundary(case: Path) -> dict[str, int]:
             for m in re.finditer(r"^\s*(\w+)\s*\{[^}]*?nFaces\s+(\d+);", text, re.M | re.S)}
 
 
+def _cellzone_size(case: Path, zone: str) -> int:
+    """constant/polyMesh/cellZones içindeki bölgenin hücre sayısı (ascii veya binary başlık)."""
+    path = case / "constant" / "polyMesh" / "cellZones"
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return 0
+    m = re.search(rb"\b" + zone.encode() + rb"\s*\{[^}]*?cellLabels\s+List<label>\s+(\d+)", data, re.S)
+    if m:
+        return int(m.group(1))
+    m = re.search(rb"\b" + zone.encode() + rb"\s*\{[^}]*?cellLabels\s+List<label>\s*(\d*)\s*\(", data, re.S)
+    return int(m.group(1)) if m and m.group(1) else 0
+
+
 def make_watchdog(u_ref: float):
     """simpleFoam satırlarını inceler; ıraksama görürse sebep döndürür (süreç anında durdurulur)."""
     u_limit = max(50.0 * abs(u_ref), 100.0)
     pat_umax = re.compile(r"max\(mag\(U\)\) = ([^\s]+)")
     pat_cont = re.compile(r"sum local = ([^\s,]+)")
+    n_cont = [0]  # süreklilik satırı sayacı: ilk adımlarda (U = 0 başlangıç, sıkıştırılabilir) büyük hata doğaldır
 
     def check(line: str):
         low = line.lower()
@@ -626,7 +783,8 @@ def make_watchdog(u_ref: float):
         if m:
             try:
                 v = float(m.group(1))
-                if not math.isfinite(v) or v > 1.0:
+                n_cont[0] += 1
+                if not math.isfinite(v) or v > (1.0 if n_cont[0] > 90 else 1.0e3):
                     return f"ıraksama: süreklilik hatası {v:.3g}"
             except ValueError:
                 return "ıraksama: süreklilik hatası okunamadı (NaN)"
@@ -782,6 +940,21 @@ def mesh_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, ru
         if leak > 0:
             raise CFDError("MESH", f"Ağ sızıntısı: dış kutu yüzeyleri ağda kaldı ({leak} yüz).", code="MESH_LEAK",
                            hint="Geometri kapalı değil veya locationInMesh hacim dışında; CAD'i kontrol edin.")
+    if cfg.rot_rpm:
+        rot = PH.rotor_values(meta, cfg, plan)
+        echo(f"  [MESH] dönen bölge (MRF): uyumlu silindir bölge r={rot['radius'] * 1e3:.4g} mm, "
+             f"boy {rot['length'] * 1e3:.4g} mm -> '{rot['patch']}' yaması")
+        runner.run(["topoSet"], "topoSet", "MESH", remaining())
+        runner.run(["createPatch", "-overwrite"], "createPatch", "MESH", remaining())
+        bnd = read_boundary(case)
+        info["rotor_faces"] = bnd.get(rot["patch"], 0)
+        zone_cells = _cellzone_size(case, "rotor")
+        info["rotor_cells"] = zone_cells
+        if zone_cells == 0:
+            raise CFDError("MESH", "Dönen bölge (MRF) silindiri hiç hücre içermiyor.", code="ROTOR_EMPTY",
+                           hint="--rot-origin / --rot-radius / --rot-length değerlerini (model birimi) kontrol edin.")
+        if info["rotor_faces"] == 0:
+            warnings.append("ROTOR_NO_WALL: dönen bölgede duvar yüzü yok; tork hesaplanamaz (yalnızca akışkan döner).")
     info["patch_faces"] = bnd
     info["layers"] = add_layers
     info["parallel"] = cores if par_mesh else 1
@@ -793,24 +966,46 @@ def solve_case(case: Path, cfg: RunConfig, phys: dict, cores: int, runner: Stage
                echo=print) -> tuple[dict, int, list[str]]:
     warnings: list[str] = []
     _reset_zero(case)
+    prof = phys["prof"]
+    app = prof["app"]
+    tv = phys.get("time") or {}
+    transient = prof["transient"]
+    t_end = float(tv.get("end_time") or cfg.iters)
     t_solve = cfg.stage_timeout("SOLVER")
-    watchdog = make_watchdog(cfg.vel)
-    state = {"iter": 0, "res": {}, "converged": False, "umax": None, "history": []}
-    pat_time = re.compile(r"^Time = (\d+)")
+    watchdog = make_watchdog(phys.get("u_ref") or cfg.vel or 1.0)
+    state = {"iter": 0, "res": {}, "converged": False, "umax": None, "history": [], "t": 0.0, "co_max": None,
+             "mach_max": None, "transient": transient, "end_time": t_end, "app": app}
+    pat_time = re.compile(r"^Time = ([0-9.eE+-]+)s?$")
     pat_res = re.compile(r"Solving for (\w+), Initial residual = ([^\s,]+)")
     pat_umax = re.compile(r"max\(mag\(U\)\) = ([^\s]+)")
+    pat_ma = re.compile(r"max\((?:mag\()?Ma\)?\) = ([^\s]+)")
+    pat_co = re.compile(r"Courant Number mean: [^\s]+ max: ([^\s]+)|Mean and max Courant Numbers = [^\s]+ ([^\s]+)")
     every = max(1, cfg.iters // 10)
+    nxt = {"f": 0.1}
 
     def progress(line):
         m = pat_time.match(line)
         if m:
-            it = int(m.group(1))
+            try:
+                t = float(m.group(1))
+            except ValueError:
+                return
             if state["iter"] and state["res"]:
-                state["history"].append((state["iter"], dict(state["res"])))
-            state["iter"] = it
-            if it % every == 0:
-                r = state["res"]
-                echo(f"  [SOLVE] iter {it:5d}  " + "  ".join(f"{k} {v:.2e}" for k, v in list(r.items())[:4]))
+                state["history"].append((state["t"] if transient else state["iter"], dict(state["res"])))
+            state["iter"] += 1 if transient else 0
+            if not transient:
+                state["iter"] = int(t)
+            state["t"] = t
+            r = state["res"]
+            if transient:
+                f = t / t_end if t_end else 0.0
+                if f >= nxt["f"]:
+                    nxt["f"] = math.floor(f * 10 + 1e-9) / 10 + 0.1
+                    co = f"  Co {state['co_max']:.2f}" if state["co_max"] is not None else ""
+                    ma = f"  Ma {state['mach_max']:.2f}" if state["mach_max"] is not None else ""
+                    echo(f"  [SOLVE] t = {t:.4g} s  (%{min(f, 1) * 100:.0f}){co}{ma}")
+            elif state["iter"] % every == 0:
+                echo(f"  [SOLVE] iter {state['iter']:5d}  " + "  ".join(f"{k} {v:.2e}" for k, v in list(r.items())[:4]))
             return
         m = pat_res.search(line)
         if m:
@@ -825,11 +1020,30 @@ def solve_case(case: Path, cfg: RunConfig, phys: dict, cores: int, runner: Stage
                 state["umax"] = float(m.group(1))
             except ValueError:
                 pass
-        if "SIMPLE solution converged" in line:
+            return
+        m = pat_ma.search(line)
+        if m:
+            try:
+                state["mach_max"] = float(m.group(1))
+            except ValueError:
+                pass
+            return
+        m = pat_co.search(line)
+        if m:
+            try:
+                state["co_max"] = float(m.group(1) or m.group(2))
+            except (TypeError, ValueError):
+                pass
+            return
+        if "solution converged" in line and "SIMPLE" in line:
             state["converged"] = True
 
     def par(cmd):
         return ["mpirun", "--oversubscribe", "-np", str(cores), *cmd, "-parallel"] if cores > 1 else cmd
+
+    def clean_proc():
+        for p in case.glob("processor*"):
+            shutil.rmtree(p, ignore_errors=True)
 
     t0 = time.time()
     used = cores
@@ -838,52 +1052,62 @@ def solve_case(case: Path, cfg: RunConfig, phys: dict, cores: int, runner: Stage
         if rc != 0:
             warnings.append("MPI_FALLBACK: decomposePar başarısız; tek çekirdeğe düşüldü.")
             used = 1
-    echo("  [SOLVE] potentialFoam (başlangıç alanı yumuşatma)")
-    rc, _ = runner.run(par(["potentialFoam"]) if used > 1 else ["potentialFoam"], "potentialFoam", "SOLVER",
-                       min(120, t_solve), raise_on_fail=False)
-    if rc != 0 and used > 1:
-        # MPI hatası olabilir: tek çekirdekte potentialFoam'u yeniden dene
-        for p in case.glob("processor*"):
-            shutil.rmtree(p, ignore_errors=True)
-        warnings.append("MPI_FALLBACK: paralel potentialFoam başarısız; tek çekirdeğe düşüldü.")
-        used = 1
-        _reset_zero(case)
-        rc, _ = runner.run(["potentialFoam"], "potentialFoam.serial", "SOLVER", min(120, t_solve), raise_on_fail=False)
-    if rc != 0:
-        warnings.append("POTENTIAL_SKIPPED: potentialFoam başarısız; standart başlangıç alanı kullanıldı.")
-        if used == 1:
+    if prof["potential"]:
+        echo("  [SOLVE] potentialFoam (başlangıç alanı yumuşatma)")
+        rc, _ = runner.run(par(["potentialFoam"]) if used > 1 else ["potentialFoam"], "potentialFoam", "SOLVER",
+                           min(120, t_solve), raise_on_fail=False)
+        if rc != 0 and used > 1:
+            # MPI hatası olabilir: tek çekirdekte potentialFoam'u yeniden dene
+            clean_proc()
+            warnings.append("MPI_FALLBACK: paralel potentialFoam başarısız; tek çekirdeğe düşüldü.")
+            used = 1
             _reset_zero(case)
-        else:
-            for p in case.glob("processor*"):
-                shutil.rmtree(p, ignore_errors=True)
-            _reset_zero(case)
-            runner.run(["decomposePar", "-force"], "decomposePar.retry", "SOLVER", 120)
+            rc, _ = runner.run(["potentialFoam"], "potentialFoam.serial", "SOLVER", min(120, t_solve),
+                               raise_on_fail=False)
+        if rc != 0:
+            warnings.append("POTENTIAL_SKIPPED: potentialFoam başarısız; standart başlangıç alanı kullanıldı.")
+            if used == 1:
+                _reset_zero(case)
+            else:
+                clean_proc()
+                _reset_zero(case)
+                runner.run(["decomposePar", "-force"], "decomposePar.retry", "SOLVER", 120)
 
-    echo(f"  [SOLVE] simpleFoam ({cfg.turb}, {cfg.iters} iter, {used} çekirdek)")
+    if transient:
+        what = f"t_son {t_end:.4g} s, maxCo {tv.get('max_co', 0):g}"
+    else:
+        what = f"{cfg.iters} iter"
+    turb = cfg.turb if cfg.turb != "inviscid" else "viskozitesiz (Euler)"
+    echo(f"  [SOLVE] {app} ({PH.model_label(prof)}, {turb}, {what}, {used} çekirdek)")
     left = max(t_solve - (time.time() - t0), 10)
-    rc, lines = runner.run(par(["simpleFoam"]) if used > 1 else ["simpleFoam"], "simpleFoam", "SOLVER", left,
+    rc, lines = runner.run(par([app]) if used > 1 else [app], app, "SOLVER", left,
                            watchdog=watchdog, progress=progress, raise_on_fail=False)
     if rc != 0 and used > 1 and not runner.last_reason and state["iter"] < 2:
-        warnings.append("MPI_FALLBACK: paralel simpleFoam başlatılamadı; tek çekirdekte yeniden koşuldu.")
+        warnings.append(f"MPI_FALLBACK: paralel {app} başlatılamadı; tek çekirdekte yeniden koşuldu.")
         used = 1
-        for p in case.glob("processor*"):
-            shutil.rmtree(p, ignore_errors=True)
+        clean_proc()
         shutil.rmtree(case / "postProcessing", ignore_errors=True)
         _reset_zero(case)
-        state.update({"iter": 0, "res": {}, "history": []})
+        state.update({"iter": 0, "res": {}, "history": [], "t": 0.0})
+        nxt["f"] = 0.1
         left = max(t_solve - (time.time() - t0), 10)
-        (case / "log.simpleFoam").rename(case / "log.simpleFoam.mpi_failed")
-        rc, lines = runner.run(["simpleFoam"], "simpleFoam", "SOLVER", left, watchdog=watchdog, progress=progress)
+        (case / f"log.{app}").rename(case / f"log.{app}.mpi_failed")
+        rc, lines = runner.run([app], app, "SOLVER", left, watchdog=watchdog, progress=progress)
     elif rc != 0:
         reason = runner.last_reason
-        raise CFDError("SOLVER", f"simpleFoam: {reason or 'çözücü durdu (zaman aşımı / hata)'}",
+        raise CFDError("SOLVER", f"{app}: {reason or 'çözücü durdu (zaman aşımı / hata)'}",
                        code="DIVERGED" if reason else "SOLVER_FAIL", last_lines=_key_lines(lines),
                        hint=_hint_for("SOLVER", reason or "zaman aşımı"))
     if state["res"]:
-        state["history"].append((state["iter"], dict(state["res"])))
+        state["history"].append((state["t"] if transient else state["iter"], dict(state["res"])))
+    if transient:
+        state["converged"] = state["t"] >= t_end * (1 - 1e-6)
     if used > 1:
         runner.run(["reconstructPar", "-latestTime"], "reconstructPar", "SOLVER", 180)
-    echo(f"  [SOLVE] OK: {state['iter']} iterasyon, {'yakınsadı' if state['converged'] else 'iter sınırı'}")
+    if transient:
+        echo(f"  [SOLVE] OK: {state['iter']} zaman adımı, t = {state['t']:.4g} s")
+    else:
+        echo(f"  [SOLVE] OK: {state['iter']} iterasyon, {'yakınsadı' if state['converged'] else 'iter sınırı'}")
     return state, used, warnings
 
 
@@ -910,9 +1134,11 @@ def run_prepared(cfg: RunConfig, case: Path, meta: dict, echo=print) -> CaseResu
     """Hazır geometri ile ağ + çözüm."""
     runner = StageRunner(case, echo)
     plan = plan_mesh(meta, cfg)
+    prof = PH.solver_profile(cfg, meta)
+    PH.validate_options(cfg, meta, prof)
     cores = resolve_cores(cfg.cores, plan["estimate"])
     mesh, mwarn = mesh_case(case, meta, cfg, plan, cores, runner, echo)
-    phys = physics_values(meta, cfg)
+    phys = setup_case(case, meta, cfg, plan, cores, mesh.get("layers", False))
     solver, used, swarn = solve_case(case, cfg, phys, cores, runner, echo)
     return CaseResult(case, meta, plan, phys, mesh, solver, used,
                       warnings=list(meta.get("warnings", [])) + plan["warnings"] + mwarn + swarn)

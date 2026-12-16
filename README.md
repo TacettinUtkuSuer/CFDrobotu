@@ -3,7 +3,7 @@
 **CFD_ENGINE (`cfd_tool`)**, tasarım mühendisinin kendi bilgisayarında, internete ve GPU'ya ihtiyaç duymadan çalışan bir
 **sanal rüzgâr tüneli ve akış test masasıdır**. Bir `.step` katı modelini veya `build123d` ile yazılmış parametrik bir
 geometriyi tek komutla OpenFOAM (ESI v2406) analizine sokar. Sonuçta basınç kaybı (ΔP<sub>total</sub>), sürükleme
-katsayısı (C<sub>d</sub>) ve manifold debi dağılımı gibi metrikleri tek dosyalık, taşınabilir bir HTML raporla verir.
+katsayısı (C<sub>d</sub>), manifold debi dağılımı, ısı transferi, Mach, Strouhal ve rotor torku gibi metrikleri tek dosyalık, taşınabilir bir HTML raporla verir.
 
 ```
 cfd.bat run geometries\test_manifold_2outlet.step --vel 2 --inlet-dir -x --outlet-dir +y,-y
@@ -25,6 +25,13 @@ cfd.bat run geometries\test_manifold_2outlet.step --vel 2 --inlet-dir -x --outle
 | **Geometri sadeleştirme** | Diş/vida yüzeyleri (dış diş -> anma çapı, iç diş -> düz delik), küçük radyus ve pahlar, `full` modda küçük delikler ağdan önce kaldırılır; her işlem doğrulanır, bozulursa geri alınır (`--simplify`). |
 | **Paralel optimizasyon** | Keşif (LHS) noktaları ve tarama setleri aynı anda çözülür; vaka başına çekirdek ve bellek otomatik bölünür (`--parallel`). |
 | **Paralel ağ** | Büyük ağda snappyHexMesh MPI ile paralel (decomposePar -> snappy -> reconstructParMesh), hata olursa seri ağa düşer; çekirdek sayısı ağ boyutuna göre seçilir. |
+| **Sınır koşulları** | Hız, Mach, debi (L/dk, m³/h, kg/s…; çok girişte alana göre bölünür), basınç farkı (toplam/statik) ve çıkış başına basınç (`--flow-rate`, `--dp`, `--outlet-p`). |
+| **Sıkıştırılabilir + ısı** | İdeal gaz (hava, N₂, O₂, CO₂, He, H₂, CH₄, Ar, özel gaz) veya su; enerji denklemi, duvar sıcaklığı/ısı akısı, enerji dengesi denetimi (`--model compressible`). |
+| **Yüksek Mach** | Transonik/süpersonik dış ve iç akış, şok yakalayan rhoCentralFoam (`--model highmach --mach 2`); `auto` modeli Mach'a göre seçer. |
+| **Zamana bağlı** | pimpleFoam / rhoPimpleFoam, Courant'a göre uyarlanır Δt, zaman ortalaması, Strouhal (FFT); quasi-2D tünel (`--transient`, `--quasi-2d`). |
+| **Dönen parça** | MRF dönen bölge (`--rpm`, eksen/merkez/yarıçap), tork ve mil gücü. |
+| **Ağ bağımsızlığı** | 3 ağ + Celik GCI, Richardson ekstrapolasyonu, rapor (`--mesh-study`). |
+| **Doğrulama paketi** | Shah, Colebrook, küre Cd, Taylor-Maccoll koni, Williamson silindir, Stokes dönen küre torku ile sapma raporu (`validate`). |
 | **3B önizleme** | Analizden önce döndürülebilir model: giriş/çıkış/duvar renkli, akış yönü oklu, ağız tablosu (Dh, alan, normal). |
 | **Profesyonel arayüz** | Koyu tema (grafit + petrol), gömülü Inter/JetBrains Mono, aşama göstergesi ve ilerleme çubuğu, metrik kartları; tamamen çevrimdışı. |
 | **3B sonuç görüntüleyici** | Duvar basıncı, X/Y/Z kesitleri, hıza göre renkli akım çizgileri; tek dosya, çevrimdışı HTML olarak paylaşım (`export3d`). |
@@ -35,7 +42,7 @@ cfd.bat run geometries\test_manifold_2outlet.step --vel 2 --inlet-dir -x --outle
 | **Iraksama bekçisi** | NaN, FPE, süreklilik hatası ve aşırı hız canlı izlenir; 500 iterasyon beklenmeden durdurulur. |
 | **Sert zaman aşımları** | CAD 30 sn / Mesh 180 sn / Solver 300 sn (fine: 900 sn). Süreç grubu sahipsiz `mpirun` bırakmadan kapanır. |
 | **Doğru fizik** | Kütle ağırlıklı toplam basınç kaybı (difüzörde yanıltıcı negatif değer vermez), statik ΔP, Cd/Fd, y⁺. |
-| **5 sağlık uyarısı** | Yakınsama, kütle korunumu, Mach sınırı, geri akış, y⁺ (türbülans modeline göre). |
+| **Sağlık uyarıları** | Yakınsama, kütle korunumu, Mach sınırı, geri akış, y⁺, kararlı hâl (transient), enerji dengesi, laminer Re. |
 | **Hibrit optimizasyon** | Latin Hypercube keşfi + sınırlı Brent/Powell yerel arama; ağ gürültüsüne karşı parametre kuantizasyonu, plato erken bitişi, 1e12 hata cezası. |
 | **SHA256 önbellek** | Aynı geometri ve parametreler bir daha çözülmez (STEP zaman damgası imzadan çıkarılır). |
 | **Excel kilidi koruması** | `results.csv` Excel'de açıkken araç çökmez; kayıt `results_pending.csv`'ye düşer, sonra birleştirilir. |
@@ -48,7 +55,7 @@ cfd.bat run geometries\test_manifold_2outlet.step --vel 2 --inlet-dir -x --outle
    |  cfd.bat (terminal)          baslat.bat -> tarayıcı --app penceresi
    v                                          v
  +----------------------------- Docker: cfd_engine:2406 ------------------------------+
- |  cfd_tool.py  (run | opt | sweep | compare | export3d | clean, PID kilidi, kutu)    |
+ |  cfd_tool.py (run|opt|sweep|compare|validate|export3d|clean, mesh-study, kilit)     |
  |     |                         ^                                                     |
  |     |                    app.py (Streamlit, 5 sekme, 3B önizleme/sonuç, Durdur)     |
  |     v                                                                               |
@@ -57,10 +64,11 @@ cfd.bat run geometries\test_manifold_2outlet.step --vel 2 --inlet-dir -x --outle
  |     v                                                                               |
  |  core/cfd.py  -- /tmp/cfd_work/<vaka> (hızlı Linux diski) --------------------------|
  |     |  master_template/ -> blockMesh -> surfaceFeatureExtract -> snappyHexMesh      |
- |     |  -> checkMesh -> decomposePar -> potentialFoam -> simpleFoam (bekçi) ->        |
+ |     |  -> checkMesh -> decomposePar -> simple/pimple/rhoSimple/rhoCentralFoam ->     |
  |     |  reconstructPar   [sert timeout + süreç grubu temizliği + MPI yedeği]          |
  |     v                                                                               |
- |  core/report.py -- metrikler, 5 sağlık uyarısı, grafikler, PyVista kesit + 3B veri  |
+ |  core/physics.py -- model/çözücü seçimi, sınır koşulları, gazlar, zaman, MRF       |
+ |  core/report.py -- metrikler, sağlık uyarıları, grafikler, PyVista kesit + 3B veri  |
  |  core/view3d.py -- plotly sahneleri (önizleme / sonuç), çevrimdışı HTML             |
  +-------------------------------------|----------------------------------------------+
                                        v
@@ -182,5 +190,10 @@ python -m unittest discover -s tests -v
 Uçtan uca doğrulama (Docker içinde): `test_pipe_internal` için ağ yakınsaması fast/medium/fine →
 ΔP<sub>total</sub> = 1,34 / 1,22 / 1,21 Pa. `test_manifold_2outlet` için debi dağılımı %50,0 / %50,0, kütle hatası < %0,001.
 Cidarlı `test_manifold_hollow` → çıkarılan akışkan hacmi 55,97 cm³ (analitik ≈ 55,8 cm³), aynı yüzey ağı ve %49,8 / %50,2 dağılım.
+
+Çözücü doğrulama paketi (Docker içinde): `cfd.bat validate --quick` (~3 dk) / `cfd.bat validate` (tam). Analitik ve
+deneysel referanslarla sapma raporu `runs/validation_report.html`; vakalar ve toleranslar: [docs/04_VALIDATION.md](docs/04_VALIDATION.md).
+Son tam paket: **14/14 PASS** — laminer boru ΔP +4,6 %, debi/basınç sınır koşulları ≤ %0,01, enerji dengesi −0,1 %,
+türbülanslı boru −3,7 %, küre C<sub>d</sub> (Re 100) −0,1 %, Mach 2 koni +0,5 %, silindir St +1,8 %, MRF dönen küre torku −3,4 %.
 
 Ayrıntılı kullanım için: **[USAGE.md](USAGE.md)**

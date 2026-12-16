@@ -8,6 +8,7 @@ geometries/*.step
 geometries/*.stp
 geometries/*.stl
 geometries/_gen/
+geometries/_validation/
 __pycache__/
 *.pyc
 .pytest_cache/

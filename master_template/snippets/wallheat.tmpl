@@ -1,0 +1,9 @@
+    wallHeatFlux
+    {
+        type            wallHeatFlux;
+        libs            (fieldFunctionObjects);
+        patches         ("(wall|body).*");
+        executeControl  timeStep;
+        writeControl    writeTime;      // timeStep her adımda alan klasörü yazar
+        log             false;
+    }

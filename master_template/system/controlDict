@@ -12,15 +12,15 @@ FoamFile
 }
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
-application     simpleFoam;
+application     {{APPLICATION}};
 
 startFrom       latestTime;
 startTime       0;
 stopAt          endTime;
 endTime         {{END_TIME}};
-deltaT          1;
-
-writeControl    timeStep;
+deltaT          {{DELTA_T}};
+{{TIME_CONTROLS}}
+writeControl    {{WRITE_CONTROL}};
 writeInterval   {{WRITE_INTERVAL}};
 purgeWrite      2;              // disk tasarrufu: en fazla 2 zaman klasoru
 
@@ -33,14 +33,14 @@ runTimeModifiable false;
 
 functions
 {
-    // Kutle agirlikli toplam basinc icin alan: total(p) = rho*p + 0.5*rho*|U|^2 [Pa]
+    // Kutle agirlikli toplam basinc icin alan [Pa]:
+    //   sikistirilamaz total(p) = rhoInf*p + 0.5*rhoInf*|U|^2 ; sikistirilabilir total(p) = p + 0.5*rho*|U|^2
     totalPressure
     {
         type            pressure;
         libs            (fieldFunctionObjects);
         mode            total;
-        rho             rhoInf;
-        rhoInf          {{RHO}};
+{{PRESSURE_RHO}}
         pRef            0;
         executeControl  timeStep;
         writeControl    writeTime;
@@ -53,7 +53,7 @@ functions
         type            fieldMinMax;
         libs            (fieldFunctionObjects);
         mode            magnitude;
-        fields          (U p);
+        fields          ({{MINMAX_FIELDS}});
         writeControl    timeStep;
         log             true;
     }

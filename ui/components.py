@@ -24,6 +24,9 @@ _ICONS = {
     "history": '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
     "compare": '<path d="M16 3h5v5"/><path d="M8 3H3v5"/><path d="M12 22v-8.3a4 4 0 0 0-1.17-2.83L3 3"/><path d="m15 9 6-6"/>',
     "file": '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
+    "login": '<path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><path d="m10 17 5-5-5-5"/><path d="M15 12H3"/>',
+    "thermostat": '<path d="M14 4v10.54a4 4 0 1 1-4 0V4a2 2 0 0 1 4 0Z"/>',
+    "verified": '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/>',
     "tool": '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
 }
 
@@ -58,7 +61,7 @@ def pill(text: str, tone: str = "idle") -> str:
 
 def card_head(title: str, desc: str = "", ic: str = "cube") -> str:
     d = f'<div class="d">{esc(desc)}</div>' if desc else ""
-    return f'<div class="card-head"><div class="iç">{icon(ic)}</div><div><div class="t">{esc(title)}</div>{d}</div></div>'
+    return f'<div class="card-head"><div class="ic">{icon(ic)}</div><div><div class="t">{esc(title)}</div>{d}</div></div>'
 
 
 def page_head(title: str, desc: str = "") -> str:
@@ -104,7 +107,8 @@ def note(text: str, tone: str = "warn") -> str:
 # ----------------------------------------------------------------------------- canlı is durumu
 STAGES = [("CAD", "Geometri"), ("MESH", "Ağ"), ("SOLVE", "Çözüm"), ("REPORT", "Rapor")]
 _RE_ITER = re.compile(r"\[SOLVE\] iter\s+(\d+)")
-_RE_BATCH = re.compile(r"\[(OPT|SWEEP) (\d+)/(\d+)\]")
+_RE_BATCH = re.compile(r"\[(OPT|SWEEP|VALIDATE|MESH-STUDY) (\d+)/(\d+)\]")
+_RE_PCT = re.compile(r"\[SOLVE\] t = \S+ s\s+\(%(\d+)\)")
 
 
 _FOLD = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
@@ -117,7 +121,7 @@ def _fold(s: str) -> str:
 
 def parse_progress(lines: list[str], iters_total: int | None) -> dict:
     """Log kuyruğundan aşama, iterasyon ve toplu is (opt/sweep) ilerlemesini çıkarır."""
-    stage, it, batch, state = None, None, None, None
+    stage, it, batch, state, pct = None, None, None, None, None
     for ln in lines:
         for key, _ in STAGES:
             if f"[{key}]" in ln:
@@ -125,18 +129,26 @@ def parse_progress(lines: list[str], iters_total: int | None) -> dict:
         m = _RE_ITER.search(ln)
         if m:
             it = int(m.group(1))
+        m = _RE_PCT.search(ln)
+        if m:
+            pct = int(m.group(1))
         m = _RE_BATCH.search(ln)
         if m:
             batch = (m.group(1), int(m.group(2)), int(m.group(3)))
         f = _fold(ln)
         if "=== ERROR_DIGEST ===" in ln:
             state = "error"
-        elif "+-- SONUC" in f or "OPTIMIZASYON OZETI" in f or "TARAMA OZETI" in f:  # katlanmis (ASCII) karsilastirma
+        elif "OPTIMIZASYON OZETI" in f or "TARAMA OZETI" in f or "DOGRULAMA OZETI" in f \
+                or "AG BAGIMSIZLIGI OZETI" in f:  # katlanmis (ASCII) karsilastirma
+            state = "done"
+        elif "+-- SONUC" in f and batch is None:
             state = "done"
         elif "PREFLIGHT OK" in f or "ON KONTROL TAMAM" in f:
             state = "preflight"
     frac = None
-    if stage == "SOLVE" and it and iters_total:
+    if stage == "SOLVE" and pct is not None:
+        frac = min(pct / 100.0, 1.0)
+    elif stage == "SOLVE" and it and iters_total:
         frac = min(it / iters_total, 1.0)
     return {"stage": stage, "iter": it, "iters": iters_total, "frac": frac, "batch": batch, "state": state}
 

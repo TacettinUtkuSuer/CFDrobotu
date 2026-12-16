@@ -61,13 +61,16 @@ OpenFOAM metre ile çalışır. Varsayılan `--scale 0.001`, yani CAD'in **mm** 
 
 1. `baslat.bat`'a çift tıklayın. Motor başlar ve sekmesiz bir uygulama penceresi açılır (koyu tema; yazı tipleri
    gömülüdür, internet gerekmez). Üst çubukta motor durumu, kenar çubuğunda durum kartı ve bakım işlemleri bulunur.
-2. **1. Analiz (Run):** `geometries/` içinden dosya seçin veya STEP yükleyin; hız, akış tipi ve kaliteyi seçin.
+2. **1. Analiz (Run):** `geometries/` içinden dosya seçin veya STEP yükleyin; akış tipi, akışkan, fizik modeli ve kaliteyi seçin.
+   - **Sınır koşulları** kartı: hız / debi (birim seçmeli) / basınç farkı; dış akışta hız veya Mach; çıkış basınçları.
+   - **Fizik** kartı: giriş sıcaklığı, çalışma basıncı, duvar ısıl koşulu, zamana bağlı çözüm (bitiş süresi, Courant)
+     ve **Dönen bölge (MRF)** ayarları. **Ağ bağımsızlığı** anahtarı 3 ağ + GCI çalıştırır.
    - **🧊 3B Önizleme** modeli döndürülebilir 3B olarak gösterir: giriş yeşil, çıkışlar kırmızı/turuncu, duvar yarı saydam,
      akış yönü oklarla; cidarlı parçada orijinal gövde de soluk gösterilir. Üstte boyut, hacim, Dh/Aref; altta
      ağız tablosu (Dh, alan, merkez, normal). Dosya yükleyince önizleme kendiliğinden açılır. Çalışan analizi beklemez.
    - **Ön kontrol (dry-run)** yaklaşık 2 saniye sürer ve hataları ağ kurmadan bulur.
    - **Analizi başlat** ile koşum başlar. Alttaki **Canlı çıktı** panelinde aşama göstergesi (Geometri → Ağ → Çözüm →
-     Rapor), simpleFoam iterasyon ilerleme çubuğu ve son 80 satır akar; tarayıcı dönmez. Bitince **Sonuçları aç**
+     Rapor), çözücü ilerleme çubuğu (iterasyon veya zamana bağlıda benzetim süresi %) ve son 80 satır akar; tarayıcı dönmez. Bitince **Sonuçları aç**
      özet metrik kartlarını, sağlık denetimlerini, 3B sahneyi ve tam raporu gösterir.
    - **Durdur** ile çalışan analiz, `mpirun`/`snappyHexMesh` dahil tüm alt süreçleriyle anında kesilir.
 3. **2. 3B Sonuç:** Biten her vakanın etkileşimli 3B sahnesi: renk alanı |U| veya p; katmanlar duvar/cisim yüzeyi
@@ -77,7 +80,8 @@ OpenFOAM metre ile çalışır. Varsayılan `--scale 0.001`, yani CAD'in **mm** 
 4. **3. Optimizasyon & Tarama:** `geometries/*.py` betiğini seçip `opt` (min/max/bütçe) veya `sweep` (değer listesi) çalıştırın.
 5. **4. Kıyaslama:** İki veya daha fazla vakayı seçip yan yana metrik ve kesit görselleri alın.
 6. **5. Arşiv:** `results.csv` tablosunu filtreleyin; herhangi bir vakanın raporunu (ve isterseniz 3B sahnesini) açın.
-6. Kenar çubuğundaki **Geçici Dosyaları Temizle** sahipsiz `/tmp` kalıntılarını siler.
+7. **6. Doğrulama:** hızlı / tam / seçili doğrulama paketini çalıştırır, sapma tablosunu gösterir.
+8. Kenar çubuğundaki **Geçici Dosyaları Temizle** sahipsiz `/tmp` kalıntılarını siler.
    **Eski ağı sil** ise belirtilen günden eski ağır klasörleri siler; raporlar korunur.
 
 ---
@@ -145,6 +149,97 @@ cfd.bat run parca.step --vel 0.05 --turb laminar
 ```bash
 cfd.bat run parca.step --vel 1 --rho 870 --nu 4e-5
 ```
+
+### 3.4b Sınır koşulları: hız, debi, basınç farkı, çıkış basınçları
+
+Tam olarak birini verin: `--vel`, `--mach`, `--flow-rate`, `--dp`.
+
+```bash
+cfd.bat run parca.step --flow-rate 12lpm
+```
+```bash
+cfd.bat run parca.step --flow-rate 0.02kg/s --model compressible
+```
+```bash
+cfd.bat run parca.step --dp 250
+```
+```bash
+cfd.bat run geometries/test_manifold_2outlet.step --flow-rate 20lpm --outlet-p outlet_1=50,outlet_2=0 --inlet-dir -x --outlet-dir +y,-y
+```
+- Debi birimleri: `lpm`, `lps`, `m3/s`, `m3/h`, `kg/s`, `kg/h` (birimsiz sayı = m³/s). Birden çok girişte debi ağız
+  alanına göre bölünür. Kütle debisi sıkıştırılamazda ρ ile hacimsele çevrilir.
+- `--dp`: giriş toplam basıncı - çıkış basıncı (gösterge, Pa). `--dp-type static` statik fark ister. Debi sonuçtur.
+- `--outlet-p`: her çıkışın gösterge basıncı. Farklı basınçlarda bir çıkıştan ters akış olabilir (BACKFLOW).
+- Raporun ağız tablosu her giriş/çıkışın debi, statik/toplam basınç (ve sıkıştırılabilirde sıcaklık) değerini verir.
+
+### 3.4c Sıkıştırılabilir akış, ideal gaz, ısı transferi
+
+```bash
+cfd.bat run parca.step --vel 40 --model compressible --fluid air --t-in 300 --p-op 200000
+```
+```bash
+cfd.bat run esanjor.step --flow-rate 0.01kg/s --model compressible --wall-t 380
+```
+```bash
+cfd.bat run parca.step --vel 5 --model compressible --fluid co2 --wall-q 1500
+```
+- `compressible`: rhoSimpleFoam (kararlı) / rhoPimpleFoam (`--transient`), ideal gaz ρ = p/(RT), enerji denklemi.
+  Gazlar: air, n2, o2, co2, he, h2, ch4, ar; `water` sabit yoğunluklu sıvı + enerji. Özel gaz:
+  `--gas-mw 28.96 --gas-cp 1005 --gas-mu 1.8e-5 --gas-pr 0.71`.
+- `--p-op` mutlak çalışma (çıkış) basıncıdır; raporda basınçlar gösterge (p - p_op) olarak verilir.
+- `--wall-t` sabit sıcaklık, `--wall-q` ısı akısı (W/m², + akışkana). Hiçbiri yoksa duvar adyabatiktir.
+- `--model auto`: Ma < 0.3 sıkıştırılamaz, 0.3-0.7 compressible, üstü highmach; duvar ısısı varsa compressible.
+
+### 3.4d Yüksek Mach (transonik / süpersonik)
+
+```bash
+cfd.bat run govde.step --mach 2 --flow external --model highmach --turb inviscid
+```
+- rhoCentralFoam (Kurganov merkezi şema, şok yakalama), daima zamana bağlı; varsayılan bitiş 2 akış geçişi,
+  Courant 0.2. Dış akışta tünel kısaltılır (önde 1L, arkada 4L, yanda 2L), süpersonik çıkış sıfır gradyanlıdır.
+- Raporda max Ma, Mach kesiti ve Cd verilir. Ayrıntılı sınır tabakası gerekmiyorsa `--turb inviscid` hızlıdır.
+- Dönen bölge (MRF) bu çözücüyle kullanılamaz.
+
+### 3.4e Zamana bağlı (transient) ve girdap kopması
+
+```bash
+cfd.bat run silindir.step --vel 0.15 --flow external --transient --quasi-2d --turb laminar --end-time 8
+```
+- pimpleFoam / rhoPimpleFoam; Δt Courant sayısına göre uyarlanır (`--max-co 0.9`).
+- Değerler son yarının zaman ortalamasıdır; dış akışta Cl sinyalinden **Strouhal** (FFT) ve Cl rms çıkar.
+- `--quasi-2d`: uzun cisimler (silindir, kanat kesiti) için ince açıklıklı, kayma duvarlı tünel; çok daha az hücre.
+- STEADY_STATE uyarısı, son %20 sürede metrik hâlâ kayıyorsa çıkar: `--end-time` artırın.
+
+### 3.4f Dönen parça (fan, pervane, karıştırıcı — MRF)
+
+```bash
+cfd.bat run fan_kanal.step --vel 5 --rpm 3000 --rot-axis x --rot-origin 0,0,0 --rot-radius 60
+```
+- Hareketli referans çerçevesi (MRF, donmuş rotor): dönen silindir bölgesindeki duvarlar `body_rotor` olur.
+- Varsayılan: eksen = akış yönü, merkez = sınır kutusu merkezi, yarıçap parçayı kapsar (model biriminde, mm).
+- Raporda eksen etrafındaki tork [N·m] ve mil gücü [W] verilir. Pozitif güç = milden akışkana (pompa/fan).
+- Yön sağ el kuralıdır: başparmak eksen yönünde, parmaklar dönme yönünde.
+
+### 3.4g Ağ bağımsızlığı (mesh study)
+
+```bash
+cfd.bat run parca.step --vel 2 --mesh-study
+```
+- Kaba / orta / ince üç ağ (taban hücre boyu 1.96 / 1.4 / 1.0 kat) çözülür. Celik (2008) GCI yöntemiyle gözlenen
+  mertebe, Richardson ekstrapolasyonu ve GCI_ince yüzdesi `runs/<vaka>_mesh_study.html` raporuna yazılır.
+- GCI_ince < %5: sonuç ağdan bağımsız sayılır. Salınımlı/ıraksayan durumda kaliteyi yükseltin.
+
+### 3.4h Doğrulama paketi
+
+```bash
+cfd.bat validate --quick
+```
+```bash
+cfd.bat validate
+```
+- Hızlı paket (~3 dk): laminer boru (Shah), debi ve basınç sınır koşulları, ısı/enerji dengesi.
+- Tam paket: türbülanslı boru (Colebrook), küre Cd, Mach 2 koni (Taylor-Maccoll), silindir Re 100 (Strouhal),
+  dönen küre (MRF, Stokes torku). Sapma raporu: `runs/validation_report.html`. Ayrıntı: `docs/04_VALIDATION.md`.
 
 ### 3.5 Hibrit optimizasyon
 
@@ -254,13 +349,17 @@ Kurallar:
 Raporda her çıkış için debi (L/dk), toplam içindeki pay (%Q), P₀, p ve ters akış yüzdesi tablo olarak verilir.
 Tüm çıkışlar aynı ortam basıncına (p = 0) açılır. Farklı karşı basınçlı sistemler için sonucu buna göre yorumlayın.
 
-### 5.3 Beş sağlık uyarısı
+### 5.3 Sağlık uyarıları
 
 | Uyarı | Tetik | Öneri |
 |---|---|---|
 | **CONVERGENCE** | Son 50 iterasyonda hedef metrik %1'den fazla değişiyor veya artıklar 1e-3'ün üstünde | `--iter` değerini artırın. Sürekli salınım varsa akış gerçekten kararsızdır (ayrılma). |
 | **MASS_BALANCE** | Giriş/çıkış debi farkı %1'den büyük | Yakınsama yetersiz. `--iter` artırın veya `--quality fine` deneyin. |
-| **MACH** | Havada max hız 100 m/s'nin üstünde (Ma > 0,3) | Sıkıştırılamaz varsayım bozulur; sonuç yalnızca kaba fikir verir. |
+| **MACH** | Sıkıştırılamazda max hız 100 m/s'nin üstünde (Ma > 0,3); compressible'da max Ma > 0,8 | `--model compressible` veya `--model highmach` kullanın. |
+| **STEADY_STATE** | Zamana bağlıda son %20 sürede metrik hâlâ kayıyor | `--end-time` artırın. |
+| **END_TIME** | Benzetim bitiş zamanına ulaşmadan zaman aşımı | `--timeout` artırın; sonuç kısmidir. |
+| **ENERGY_BALANCE** | Duvar ısısı ile ṁ·cp·ΔT farkı %5'ten büyük | Yakınsama yetersiz; `--iter` artırın. |
+| **LAMINAR_RE** | `--turb laminar` iken iç akış Re > 2300 | `--turb kOmegaSST` kullanın. |
 | **BACKFLOW** | Bir çıkışta %0,5'ten fazla içeri akış | Çıkış kanalını uzatın; sonuç çıkış sınır şartından etkileniyor. |
 | **YPLUS** | kOmegaSST: 5 < y⁺ < 30 veya y⁺ > 300; kEpsilon: y⁺ < 30 | Duvar sürtünmesi doğruluğu düşer. `fine` (katmanlı) deneyin. Göreli kıyasta tolere edilebilir. |
 
@@ -269,6 +368,9 @@ Bilgi kodları:
 - `MESH_RESOLUTION`: hedef hücre çözünürlüğüne bütçe içinde ulaşılamadı.
 - `LAYERS_DROPPED`: katmanlı ağ kalite denetiminden geçemedi.
 - `MPI_FALLBACK`: paralel koşum tek çekirdeğe düştü.
+- `MODEL_AUTO`: `--model auto` seçimini ve gerekçesini yazar.
+- `QUASI_2D`: açıklık ekseni ve tünel kalınlığı.
+- `ROTOR_NO_WALL`: dönen bölgede duvar yok; tork hesaplanmaz.
 
 ---
 

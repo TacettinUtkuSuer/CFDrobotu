@@ -18,25 +18,24 @@ internalField   uniform {{U_INIT}};
 
 boundaryField
 {
+    // Giris/cikis BC'si secilen sinir kosulu moduna gore doldurulur (hiz | debi | basinc farki)
     "inlet.*"
     {
-        type            fixedValue;
-        value           uniform {{U_INLET}};
+{{U_INLET_BC}}
     }
     "outlet.*"
     {
-        type            inletOutlet;
-        inletValue      uniform (0 0 0);
-        value           uniform {{U_INIT}};
+{{U_OUTLET_BC}}
     }
     "(wall|body).*"
     {
-        type            noSlip;
+        type            {{U_WALL}};
     }
     "(tunnel|background).*"
     {
         type            slip;
     }
+{{U_PATCH_BC}}
 }
 
 // ************************************************************************* //
