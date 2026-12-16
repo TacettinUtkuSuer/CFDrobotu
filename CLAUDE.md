@@ -123,6 +123,17 @@ Her `CODE` gorevinde:
   Streamlit ornegi (`streamlit run app.py --server.port 8502`) acilir, konteyner IP'sinden Playwright ile test edilir.
 - Arayuz hazir ayar secimi: alan anahtarlari preset adiyla sonlanir (`{prefix}_{preset}_...`), boylece preset
   degisince alanlar yeni varsayilanla kurulur (Session State API uyarisi olmadan).
+- Asistan (Faz 10, core/assistant.py, cevrimdisi kural tabanli): fold() Turkce->ASCII, parse_text regex+anahtar kelime
+  tablolari -> facts[k]={v, src: metin|geometri|cevap|varsayildi}; PARSERS listesi ileride LLM ayristirici takma noktasi
+  (simdilik API yok). Geometri: cad.py `probe` komutu (izole alt surec) duzlemsel uc yuzleri yon/alan/delikli olarak
+  verir; geometri kesinse olgu yazilir, degilse soru sorulur. decide() Re/Ma/Ra ile model/turbulans/iter secer, her
+  secime gerekce yazar; to_args() formla ayni CLI'yi uretir. `cfd_tool ask`: TTY'de soru sorar, -a id=deger, --yes,
+  aksi halde soru listesi + cikis 2.
+- Arayuz asistan koprusu: FORM_KEYS alan -> Analiz form widget anahtari; koken elle/hazir ayar/asistan/varsayilan.
+  Elle ve hazir ayar alanlari onay tablosunda ISARETSIZ gelir (overwrite yok). Uygula/geri al on_click geri
+  cagrilariyla (widget kurulmadan once session_state yazilir); config.toml [global]
+  disableWidgetStateDuplicationWarning=true. Asistan sekmesi ilk gosterilir ama tab_run ONCE render edilir (run_base
+  guncel olsun). Sonuc karti @st.fragment(run_every=2) (is bitince kendini yeniler, rerun scope="app").
 
 ## Faz ilerleme tablosu
 | Faz | Icerik | Durum |
@@ -137,3 +148,4 @@ Her `CODE` gorevinde:
 | 7  | --simplify (dis/radyus/pah/delik), paralel opt/sweep, paralel snappy, uyarlanir cekirdek, tam Turkce | TAMAM |
 | 8  | Sinir kosullari (debi/dP/cikis p), sikistirilabilir ideal gaz + isi, yuksek Mach, zamana bagli, MRF, --mesh-study GCI, validate | TAMAM |
 | 9  | Gozenekli/fan/puruz/zamanla giris, dogal tasinim (kapali hacim), kavitasyon, AMI, VOF, CHT, guven puani + danisman, preset, batch, PDF/Excel, resume/mapFields, Pareto/tornado/hedef, arayuz + E2E | TAMAM |
+| 10 | Asistan: cevrimdisi Turkce anlatim, geometri cikarimi, eksik bilgi diyalogu, gerekceli karar, elle ayar koruyan onay + geri al, sade sonuc yorumu, cfd_tool ask | TAMAM |

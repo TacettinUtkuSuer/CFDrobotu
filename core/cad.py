@@ -44,6 +44,12 @@ def prepare_geometry(source: str, out_dir: str, flow: str = "internal", scale: f
     return call_python_module("core.cad", args, timeout=timeout, stage="CAD")
 
 
+def probe_geometry(source: str, timeout: float = 60.0) -> dict:
+    """Asistan için hafif geometri yoklaması (ağ/vaka yazmaz): model birimli sınır kutusu, hacim ve her yöndeki
+    düzlemsel uç yüzeyler (alan, delik var mı). İç/dış/kapalı akış ve birim tahmini core/assistant.py'de yapılır."""
+    return call_python_module("core.cad", {"cmd": "probe", "source": str(source)}, timeout=timeout, stage="CAD")
+
+
 AXIS_WALLS = {"px": (1.0, 0.0, 0.0), "mx": (-1.0, 0.0, 0.0), "py": (0.0, 1.0, 0.0), "my": (0.0, -1.0, 0.0),
               "pz": (0.0, 0.0, 1.0), "mz": (0.0, 0.0, -1.0)}
 
@@ -695,10 +701,73 @@ def _build(a: dict) -> dict:
     return {"path": str(Path(path).resolve())}
 
 
+def _probe(a: dict) -> dict:
+    """Model biriminde (ölçeksiz) sınır kutusu, hacim ve 6 yönün düzlemsel uç yüzeyleri."""
+    import numpy as np
+    import trimesh
+
+    src = Path(a["source"])
+    if not src.exists():
+        raise _Fail("NO_INPUT", f"Dosya yok: {src}", "geometries/ altındaki dosya adını kontrol edin.")
+    out: dict = {"source": str(src), "kind": "", "ends": {}, "stl_names": []}
+    if src.is_dir():
+        v, f, labels = _load_stl_dir(src)
+        mesh = trimesh.Trimesh(vertices=v, faces=f, process=False)
+        out["kind"] = "stl_dir"
+        out["stl_names"] = sorted(set(labels.tolist()))
+    elif src.suffix.lower() in (".step", ".stp"):
+        from build123d import Face, GeomType
+        solid = _load_step_solid(src)
+        out["kind"] = "step"
+        bb = solid.bounding_box()
+        lo = np.array([bb.min.X, bb.min.Y, bb.min.Z])
+        hi = np.array([bb.max.X, bb.max.Y, bb.max.Z])
+        ext = hi - lo
+        diag = float(np.linalg.norm(ext))
+        tol = max(diag * 1e-4, 1e-9)
+        planar = 0
+        for f in solid.faces():
+            if f.geom_type != GeomType.PLANE:
+                continue
+            planar += 1
+            n = f.normal_at(f.center())
+            nv = np.array([n.X, n.Y, n.Z])
+            c = f.center()
+            cv = np.array([c.X, c.Y, c.Z])
+            for dname, dv in DIRS.items():
+                dv = np.array(dv, float)
+                if nv @ dv > 0.999 and abs(cv @ dv - max(hi @ dv, lo @ dv)) < tol:
+                    ax = int(np.argmax(np.abs(dv)))
+                    face_box = float(np.prod([ext[i] for i in range(3) if i != ax]))
+                    e = out["ends"].setdefault(dname, {"n": 0, "area": 0.0, "holed": False, "box_frac": 0.0,
+                                                       "port_area": 0.0})
+                    e["n"] += 1
+                    e["area"] += float(f.area)
+                    holes = f.inner_wires()
+                    e["holed"] = e["holed"] or bool(holes)
+                    try:   # cidarlı parçada ağız = delik (iç tel) alanı; dolu uçta yüzeyin kendisi
+                        e["port_area"] += sum(float(Face(w).area) for w in holes) if holes else float(f.area)
+                    except Exception:  # noqa: BLE001
+                        e["port_area"] += float(f.area)
+                    e["box_frac"] = e["area"] / face_box if face_box > 0 else 0.0
+        out.update({"bbox_min": lo.tolist(), "bbox_max": hi.tolist(), "volume": float(solid.volume),
+                    "area": float(solid.area), "n_faces": len(solid.faces()), "n_planar": planar})
+        return out
+    elif src.suffix.lower() == ".stl":
+        mesh = trimesh.load(str(src), force="mesh")
+        out["kind"] = "stl"
+    else:
+        raise _Fail("BAD_INPUT", f"Desteklenmeyen dosya: {src.suffix}", ".step/.stp, .stl veya STL klasörü verin.")
+    out.update({"bbox_min": mesh.bounds[0].tolist(), "bbox_max": mesh.bounds[1].tolist(),
+                "volume": float(abs(mesh.volume)) if mesh.is_watertight else 0.0, "area": float(mesh.area),
+                "watertight": bool(mesh.is_watertight)})
+    return out
+
+
 def _main() -> int:
     a = json.loads(sys.argv[1])
     try:
-        res = _prepare(a) if a["cmd"] == "prepare" else _build(a)
+        res = {"prepare": _prepare, "probe": _probe}.get(a["cmd"], _build)(a)
         emit_json(res)
         return 0
     except _Fail as e:

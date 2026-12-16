@@ -7,6 +7,7 @@ Başlatma:  streamlit run app.py   (Docker içinde otomatik; Windows'ta baslat.b
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import signal
@@ -21,6 +22,7 @@ import streamlit as st
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from core import LOCK_FILE, RESULTS_CSV, RUNS_DIR, WORK_ROOT  # noqa: E402
+from core import assistant as AS  # noqa: E402
 from core import presets as PS  # noqa: E402
 from ui import components as ui  # noqa: E402
 
@@ -711,6 +713,7 @@ def tab_run() -> None:
             html(ui.note("geometries/ klasörüne bir .step dosyası koyun veya yukarıdan yükleyin.", "info"))
             return
         base = ["run", src, *args] + (["--name", name] if name.strip() else [])
+        st.session_state["run_base"] = base   # Asistan sekmesi analizi bu formdan başlatır
         if c[1].button("3B önizleme", icon=":material/view_in_ar:", use_container_width=True) \
                 or st.session_state.pop("auto_preview", False):
             run_preview(src, args)
@@ -727,7 +730,7 @@ def tab_run() -> None:
         with st.expander("Son ağ bağımsızlığı raporu", icon=":material/grid_on:"):
             st.components.v1.html(ui.dark_report(ms_html.read_text(encoding="utf-8")), height=620, scrolling=True)
     pv = st.session_state.get("preview")
-    if pv and pv["src"] == src:
+    if pv and pv["src"] == src and not pv.get("asst"):
         render_preview(pv)
     batch_card()
 
@@ -763,10 +766,10 @@ def batch_card() -> None:
                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
-def run_preview(src: str, args: list[str]) -> None:
+def run_preview(src: str, args: list[str], store: str = "preview") -> None:
     """Kilitsiz ön uçuş + 3B önizleme verisi (çalışan analizi etkilemez)."""
     UI_DIR.mkdir(parents=True, exist_ok=True)
-    npz = UI_DIR / "preview.npz"
+    npz = UI_DIR / ("preview.npz" if store == "preview" else f"{store}.npz")
     npz.unlink(missing_ok=True)
     cmd = [sys.executable, str(ROOT / "cfd_tool.py"), "run", src, *args, "--preview-out", str(npz)]
     with st.spinner("Geometri hazırlanıyor (izole CAD alt süreci)…"):
@@ -775,13 +778,13 @@ def run_preview(src: str, args: list[str]) -> None:
             log, ok = (r.stdout + r.stderr).strip(), r.returncode == 0 and npz.exists()
         except subprocess.TimeoutExpired:
             log, ok = "Önizleme 240 sn içinde bitmedi (çok büyük geometri?).", False
-    st.session_state["preview"] = {"src": src, "npz": str(npz), "log": log, "ok": ok, "t": time.time(),
-                                   "args": " ".join(args)}
+    st.session_state[store] = {"src": src, "npz": str(npz), "log": log, "ok": ok, "t": time.time(),
+                               "args": " ".join(args)}
 
 
-def render_preview(pv: dict) -> None:
+def render_preview(pv: dict, kp: str = "pv") -> None:
     from core import view3d as V
-    with st.container(border=True, key="card_7"):
+    with st.container(border=True, key="card_7" if kp == "pv" else f"card_7_{kp}"):
         html(ui.card_head("Geometri önizleme", Path(pv["src"]).name + " · yamalar, ağızlar ve akış yönü", "layers"))
         if not pv["ok"]:
             html(ui.note("HATA: Ön kontrol başarısız; ayrıntı aşağıda. Ayarları değiştirip tekrar önizleyin.", "err"))
@@ -798,14 +801,409 @@ def render_preview(pv: dict) -> None:
             html(ui.note(w, "info"))
         for w in meta.get("warnings", []):
             html(ui.note(w, "warn"))
-        ghost = "ghost_v" in data and st.toggle("Orijinal parçayı yarı saydam göster", True, key="pv_ghost")
-        st.plotly_chart(V.preview_figure(data, show_ghost=ghost), config={"displaylogo": False}, key="pv_chart")
+        ghost = "ghost_v" in data and st.toggle("Orijinal parçayı yarı saydam göster", True, key=f"{kp}_ghost")
+        st.plotly_chart(V.preview_figure(data, show_ghost=ghost), config={"displaylogo": False}, key=f"{kp}_chart")
         rows = V.preview_table(meta)
         if rows:
             st.dataframe(rows, hide_index=True, use_container_width=True)
         with st.expander("Ön kontrol çıktısı (şeffaflık kutusu)", icon=":material/terminal:"):
             st.code(pv["log"][-4000:], language="text")
             st.caption(f"Ayarlar: {pv['args']}")
+
+
+# =============================================================================
+# 0. asistan (CFD bilmeyen kullanıcı: Türkçe anlatım -> sorular -> gerekçeli öneri -> onaylı uygulama)
+# =============================================================================
+_MISSING = "__yok__"
+# asistan alanı -> Analiz formundaki widget anahtarı. "{k}" hazır ayara bağlı önek (run_<preset|x>).
+FORM_KEYS = {"flow": "{k}_flow", "fluid": "{k}_fluid", "model": "{k}_model", "turb": "{k}_turb", "quality": "{k}_q",
+             "iters": "{k}_it", "transient": "{k}_tr", "roughness": "{k}_rough", "quasi_2d": "{k}_q2d",
+             "scale": "run_sc", "flow_dir": "run_fd", "inlet_dir": "run_in", "outlet_dir": "run_out", "bc": "run_bc",
+             "vel": "run_vel", "q": "run_q", "qu": "run_qu", "dp": "run_dp", "bc_ext": "run_bcx", "vel_ext": "run_velx",
+             "mach": "run_mach", "t_in": "run_tin", "p_op": "run_pop", "wall": "run_wall", "wall_t": "run_tw",
+             "wall_q": "run_qw", "wall_map": "run_wmap", "gravity_c": "run_gravc", "gravity": "run_grav",
+             "rpm": "run_rpm", "rot_axis": "run_rax", "rot_mode": "run_rmode", "vof": "run_vof", "solid": "run_solid",
+             "solid_q": "run_sq", "rho": "run_rho", "nu": "run_nu", "src": "run_src", "name": "run_name"}
+INT_FIELDS = {"iters"}
+FLOAT_FIELDS = {"vel", "q", "dp", "vel_ext", "mach", "t_in", "p_op", "wall_t", "wall_q", "rpm", "roughness", "solid_q",
+                "rho", "nu"}
+
+
+def _form_prefix() -> tuple[str, dict]:
+    preset = st.session_state.get("run_preset") or ""
+    return f"run_{preset or 'x'}", (PS.PRESETS[preset]["set"] if preset else {})
+
+
+def form_state() -> tuple[dict, dict, dict]:
+    """Analiz formunun şu anki değerleri, her alanın kökeni ('elle', 'hazır ayar', 'asistan', 'varsayılan') ve
+    alan -> widget anahtarı. Elle değiştirilen alanlar asistan önerisinde varsayılan olarak SEÇİLMEZ."""
+    k, P = _form_prefix()
+    ss = st.session_state
+    applied = ss.get("asst_applied", {})
+    geoms = list_geometries()
+    cur, origin, keys = {}, {}, {}
+    for f, (_lbl, dflt) in AS.FIELDS.items():
+        key = FORM_KEYS[f].format(k=k)
+        keys[f] = key
+        base = P.get(f, dflt)
+        if f == "src":
+            base = geoms[0] if geoms else None
+        v = ss.get(key, base)
+        cur[f] = v
+        if key in applied and applied[key] == v:
+            origin[f] = "asistan"
+        elif f in P and v == P[f]:
+            origin[f] = "hazır ayar"
+        elif key in ss and v != base:
+            origin[f] = "elle"
+        else:
+            origin[f] = "varsayılan"
+    return cur, origin, keys
+
+
+def _coerce(field: str, v):
+    if field in INT_FIELDS:
+        return int(v)
+    if field in FLOAT_FIELDS:
+        return float(v)
+    return v
+
+
+def _asst_apply(fields: list[str], values: dict) -> None:
+    """on_click geri çağrısı: seçili alanları forma yazar (widget'lar oluşmadan önce) ve geri alma kaydı tutar."""
+    _cur, _org, keys = form_state()
+    ss = st.session_state
+    undo = {}
+    applied = dict(ss.get("asst_applied", {}))
+    for f in fields:
+        key = keys[f]
+        undo[key] = ss[key] if key in ss else _MISSING
+        val = _coerce(f, values[f])
+        ss[key] = val
+        applied[key] = val
+    ss["asst_undo"] = undo
+    ss["asst_applied"] = applied
+    ss["asst_msg"] = f"{len(fields)} ayar Analiz formuna uygulandı. İşaretlemediğiniz ayarlar olduğu gibi kaldı."
+
+
+def _asst_undo() -> None:
+    ss = st.session_state
+    applied = dict(ss.get("asst_applied", {}))
+    for key, v in (ss.get("asst_undo") or {}).items():
+        if v == _MISSING:
+            ss.pop(key, None)
+        else:
+            ss[key] = v
+        applied.pop(key, None)
+    ss["asst_applied"] = applied
+    ss["asst_undo"] = None
+    ss["asst_msg"] = "Geri alındı: form, uygulamadan önceki haline döndü."
+
+
+def _asst_state() -> dict:
+    if "asst" not in st.session_state:
+        st.session_state["asst"] = AS.new_state()
+    return st.session_state["asst"]
+
+
+def _probe_cached(src: str) -> tuple[dict | None, str]:
+    from core import CFDError
+    from core.cad import probe_geometry
+    p = ROOT / src
+    sig = f"{src}:{p.stat().st_mtime if p.exists() else 0}"
+    cache = st.session_state.setdefault("asst_probe_cache", {})
+    if sig not in cache:
+        try:
+            cache[sig] = (probe_geometry(str(p)), "")
+        except CFDError as e:
+            cache[sig] = (None, f"{e.reason} {e.hint}".strip())
+        except Exception as e:  # noqa: BLE001 - arayüz asla çökmez
+            cache[sig] = (None, f"{type(e).__name__}: {e}")
+    return cache[sig]
+
+
+def _question_widget(q: dict, n: int) -> None:
+    """Tek soruyu (seçim / sayı / miktar+birim / yön+sıcaklık) çizer; Cevapla / Bilmiyorum."""
+    stt = _asst_state()
+    kq = f"asst_q_{q['id']}_{n}"
+    with st.container(border=True, key=f"card_asst_q_{n}"):
+        html(ui.card_head("Eksik bilgi", f"{len(AS.questions(stt))} soru kaldı", "chat"))
+        st.markdown(f"**{q['text']}**")
+        if q["why"]:
+            st.caption(q["why"])
+        val, unit = None, None
+        if q["kind"] == "choice":
+            keys = [k for k, _ in q["options"]]
+            lbl = dict(q["options"])
+            val = st.radio("Seçim", keys, index=keys.index(q["default"]) if q["default"] in keys else 0,
+                           format_func=lbl.get, key=kq, label_visibility="collapsed")
+        elif q["kind"] == "number":
+            val = st.number_input("Değer", value=float(q["default"]), key=kq, format="%.6g",
+                                  label_visibility="collapsed")
+        elif q["kind"] == "quantity":
+            c = st.columns([2, 2])
+            val = c[0].number_input("Değer", value=float(q["default"]), key=kq, format="%.6g", min_value=0.0)
+            units = [u for u, _ in q["units"]]
+            unit = c[1].selectbox("Birim", units, index=units.index(q["unit_default"]) if q["unit_default"] in units
+                                  else 0, format_func=dict(q["units"]).get, key=kq + "_u")
+        elif q["kind"] == "dir_temp":
+            c = st.columns([2, 1.5, 1])
+            keys = [k for k, _ in q["options"]]
+            d0 = q["default"][0]
+            dsel = c[0].selectbox("Duvar", keys, index=keys.index(d0) if d0 in keys else 0,
+                                  format_func=dict(q["options"]).get, key=kq + "_d")
+            tv = c[1].number_input("Sıcaklık", value=float(q["default"][1]), key=kq, format="%.6g")
+            unit = c[2].selectbox("Birim", ["C", "K"], format_func={"C": "°C", "K": "K"}.get, key=kq + "_u")
+            val = (dsel, tv)
+        b = st.columns([1, 1, 3])
+        if b[0].button("Cevapla", icon=":material/check:", type="primary", key=kq + "_ok", use_container_width=True):
+            st.session_state["asst"] = AS.answer(stt, q["id"], val, unit)
+            st.rerun()
+        if b[1].button("Bilmiyorum", icon=":material/help:", key=kq + "_idk", use_container_width=True,
+                       help=f"Makul bir değer kullanılır ve 'varsayıldı' diye işaretlenir: {q['default_label']}"):
+            st.session_state["asst"] = AS.answer_unknown(stt, q["id"])
+            st.rerun()
+        b[2].caption(f"Bilmiyorsanız: {q['default_label']} (varsayıldı olarak işaretlenir)")
+
+
+def _proposal_card(prop: dict) -> None:
+    s = dict(prop["settings"])
+    s.update(st.session_state.get("asst_extra") or {})
+    cur, origin, _keys = form_state()
+    rows = AS.diff_rows(cur, s, origin)
+    for r in rows:   # geometri seçimini kullanıcı bu sekmede açıkça yaptı -> onay kutusu işaretli gelir
+        if r["field"] == "src":
+            r["apply"] = True
+    est = prop["estimates"]
+    with st.container(border=True, key="card_asst_prop"):
+        html(ui.card_head("Hazır: şunu yapacağım", "Her seçimin gerekçesi aşağıda; ayarlar onayınızla Analiz formuna "
+                                                   "yazılır", "check"))
+        items = [("Reynolds", ui.num(est.get("Re", 0)), "", "akış rejimi", "#1fa198"),
+                 ("Mach", ui.num(est.get("Ma", 0), 3), "", "sıkıştırılabilirlik", "#8fa7bd"),
+                 ("Hız ölçeği", ui.num(est.get("U", 0), 4), "m/s", "", "#4cae7f"),
+                 ("Tahmini süre", f"~{est.get('minutes', '?')}", "dk", "CPU, kaba tahmin", "#d6a243")]
+        if est.get("Ra"):
+            items.insert(0, ("Rayleigh", f"{est['Ra']:.2e}".replace(".", ","), "", "doğal taşınım", "#1fa198"))
+        html(ui.kpis(items, compact=True))
+        for r in prop["reasons"]:
+            st.markdown(f"- {r}")
+        for a in prop["assumptions"]:
+            html(ui.note(f"VARSAYILDI: {a}", "info"))
+        for n in prop["notes"]:
+            html(ui.note(n, "warn" if n.startswith("KAPSAM") else "info"))
+        for w in AS.conflict_warnings(cur, s, origin):
+            html(ui.note(f"DİKKAT: {w}", "warn"))
+        st.write("")
+        if not rows:
+            html(ui.note("OK: Analiz formu zaten bu ayarlarda; değiştirilecek bir şey yok.", "ok"))
+        else:
+            st.markdown(f"**Analiz formuyla karşılaştırma — {len(rows)} farklılık** "
+                        "(✋ = sizin elle girdiğiniz / hazır ayardan gelen değer; işaretlemezseniz korunur)")
+            sig = abs(hash(tuple((r["field"], r["proposed"]) for r in rows))) % 10 ** 8
+            hdr = st.columns([0.6, 2, 2.6, 2.6])
+            for c, t in zip(hdr, ["Uygula", "Ayar", "Şu anki", "Asistan önerisi"]):
+                c.caption(t)
+            chosen = []
+            for r in rows:
+                c = st.columns([0.6, 2, 2.6, 2.6], vertical_alignment="center")
+                on = c[0].checkbox("uygula", value=r["apply"], key=f"asst_ck_{r['field']}_{sig}",
+                                   label_visibility="collapsed")
+                c[1].markdown(r["label"])
+                mark = " ✋" if r["manual"] else ""
+                c[2].markdown(f"`{r['current']}`{mark}" + (f"  \n<small>{r['origin']}</small>" if r["manual"] else ""),
+                              unsafe_allow_html=True)
+                c[3].markdown(f"**{r['proposed']}**")
+                if on:
+                    chosen.append(r["field"])
+            vals = {r["field"]: r["value"] for r in rows}
+            b = st.columns([1.3, 1.3, 1, 2])
+            b[0].button("Seçilenleri uygula", icon=":material/playlist_add_check:", type="primary",
+                        key=f"asst_apply_{sig}", use_container_width=True, disabled=not chosen,
+                        on_click=_asst_apply, args=(chosen, vals))
+            b[1].button("Hepsini uygula", icon=":material/done_all:", key=f"asst_all_{sig}", use_container_width=True,
+                        on_click=_asst_apply, args=([r["field"] for r in rows], vals))
+            if b[2].button("Vazgeç", icon=":material/close:", key=f"asst_no_{sig}", use_container_width=True):
+                st.session_state["asst_msg"] = "Öneri uygulanmadı; form değişmedi."
+        if st.session_state.get("asst_undo"):
+            st.button("Geri al (son uygulamayı)", icon=":material/undo:", key="asst_undo_btn", on_click=_asst_undo)
+
+
+def _launch_card(stt: dict) -> None:
+    base = st.session_state.get("run_base")
+    with st.container(border=True, key="card_asst_go"):
+        html(ui.card_head("Başlat", "Analiz formundaki güncel ayarlarla (uyguladıklarınız + koruduklarınız)", "play"))
+        if not base:
+            html(ui.note("Analiz formunda geometri seçili değil.", "info"))
+            return
+        if base[1] != stt.get("src"):
+            html(ui.note(f"DİKKAT: Analiz formundaki geometri ({Path(base[1]).name}) asistandakinden farklı; "
+                         "önce 'Geometri' satırını uygulayın.", "warn"))
+        c = st.columns([1, 1, 1, 2])
+        if c[0].button("3B önizleme", icon=":material/view_in_ar:", key="asst_pv", use_container_width=True):
+            run_preview(base[1], base[2:], store="asst_preview")
+        if c[1].button("Ön kontrol", icon=":material/fact_check:", key="asst_dry", use_container_width=True):
+            start_job(base + ["--dry-run"], f"asistan ön kontrol · {Path(base[1]).name}")
+            st.session_state["asst_job"] = st.session_state.get("last_job", {}).get("started")
+        if c[2].button("Analizi başlat", icon=":material/play_arrow:", type="primary", key="asst_go",
+                       use_container_width=True):
+            nm = base[base.index("--name") + 1] if "--name" in base else Path(base[1]).stem
+            start_job(base, f"asistan · {nm}")
+            st.session_state["asst_job"] = st.session_state.get("last_job", {}).get("started")
+        with st.expander("Kullanılacak komut (şeffaflık)", icon=":material/terminal:"):
+            st.code("python cfd_tool.py " + " ".join(base), language="bash")
+    pv = st.session_state.get("asst_preview")
+    if pv and pv["src"] == base[1]:
+        render_preview(pv, kp="asstpv")
+
+
+@st.fragment(run_every=2.0)
+def _asst_outcome() -> None:
+    """Asistanın başlattığı son işin sonucu: düz dilde hata açıklaması veya sonuç yorumu + sonraki adım.
+    Parça (fragment) kendini 2 sn'de bir yeniler: iş bitince kart sayfa yenilenmeden görünür."""
+    stt = _asst_state()
+    job = load_job()
+    if not job or not str(job.get("label", "")).startswith("asistan") or job_running(job):
+        return
+    lines = tail_lines(LOG_FILE, 200)
+    dig = AS.parse_digest(lines)
+    with st.container(border=True, key="card_asst_out"):
+        if dig:
+            ex = AS.explain_error(dig["code"], dig["detail"], dig["fix_hint"])
+            html(ui.card_head("Analiz durdu", "Ne oldu ve nasıl düzeltilir", "tool"))
+            html(ui.note(f"HATA: {ex['plain']}", "err"))
+            st.caption(f"Ayrıntı: {dig['code']} — {dig['detail']}")
+            if dig.get("fix_hint"):
+                html(ui.note(f"ÖNERİ: {dig['fix_hint']}", "info"))
+            if ex["ask"] and st.button("Bu bilgiyi yeniden sor", icon=":material/help:", key="asst_reask"):
+                stt = copy.deepcopy(stt)
+                stt["facts"].pop(ex["ask"], None)
+                stt["dismissed"] = [d for d in stt["dismissed"] if d != ex["ask"]]
+                st.session_state["asst"] = stt
+                st.rerun(scope="app")
+            return
+        case = _last_case_from_log(lines)
+        if "--dry-run" in job.get("args", []):
+            if any("PREFLIGHT OK" in ln for ln in lines):
+                html(ui.card_head("Ön kontrol temiz", "Geometri, birim, ağızlar ve ayarlar uyumlu", "check"))
+                html(ui.note("OK: Analizi başlatabilirsiniz.", "ok"))
+            return
+        if not case or not (RUNS_DIR / case / "summary.json").exists():
+            return
+        try:
+            summ = json.loads((RUNS_DIR / case / "summary.json").read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return
+        res = AS.interpret(summ, stt.get("goals"))
+        html(ui.card_head(f"Sonuç · {case}", "Düz Türkçe yorum; ayrıntılı sayılar aşağıdaki sonuç panelinde", "chart"))
+        for a in res["answer"]:
+            st.markdown(f"- {a}")
+        sc = (summ.get("confidence") or {}).get("score") or 0
+        html(ui.note(f"GÜVEN: {res['confidence']}", "ok" if sc >= 80 else "info" if sc >= 60 else "warn"))
+        for i in res["issues"]:
+            html(ui.note(f"DİKKAT: {i}", "warn"))
+        if res["next"]:
+            st.caption("Önerilen sonraki adım (önce karşılaştırma tablosunda gösterilir, onayınızla uygulanır):")
+            cols = st.columns(len(res["next"]))
+            for c, (lbl, chg) in zip(cols, res["next"]):
+                if c.button(lbl, key=f"asst_next_{lbl}", use_container_width=True):
+                    st.session_state["asst_extra"] = {**(st.session_state.get("asst_extra") or {}), **chg}
+                    st.rerun(scope="app")
+        if st.button("Tüm sonuç panelini aç", icon=":material/insights:", key="asst_open"):
+            st.session_state["show_report"] = case
+            st.rerun(scope="app")
+
+
+def tab_assistant() -> None:
+    html(ui.page_head("Asistan", "Derdinizi Türkçe anlatın: eksik bilgiyi ben sorayım, modeli gerekçesiyle ben "
+                                 "seçeyim. Çevrimdışı çalışır; elle yaptığınız ayarlar onayınız olmadan değişmez."))
+    stt = _asst_state()
+    c1, c2 = st.columns([1.15, 1], gap="medium")
+    with c1.container(border=True, key="card_asst_geo"):
+        html(ui.card_head("1 · Geometri", "Parçanızın STEP/STL dosyası", "cube"))
+        up = st.file_uploader("Dosya yükle", type=["step", "stp", "stl"], key="asst_up", label_visibility="collapsed")
+        if up is not None and st.session_state.get("asst_up_id") != up.file_id:
+            GEOM_DIR.mkdir(exist_ok=True)
+            dst = GEOM_DIR / Path(up.name).name
+            dst.write_bytes(up.getbuffer())
+            st.session_state["asst_up_id"] = up.file_id
+            st.session_state["asst_src"] = str(dst.relative_to(ROOT))
+        geoms = list_geometries()
+        if st.session_state.get("asst_src") not in geoms:
+            st.session_state.pop("asst_src", None)
+        src = st.selectbox("Geometri", geoms, index=None, key="asst_src", placeholder="dosya seçin veya yükleyin",
+                           format_func=lambda x: x.replace("geometries/", ""))
+        if src and stt.get("src") != src:
+            with st.spinner("Geometri inceleniyor (ağızlar, boyutlar)…"):
+                probe, err = _probe_cached(src)
+            stt = AS.set_probe(stt, src, probe)
+            st.session_state["asst"] = stt
+            if err:
+                html(ui.note(f"Geometri okunamadı: {err}", "err"))
+        pr = stt.get("probe")
+        if pr:
+            ext = [h - l for l, h in zip(pr["bbox_min"], pr["bbox_max"])]
+            ends = pr.get("ends") or {}
+            facts = {"Boyut [birim]": " × ".join(f"{e:.4g}" for e in ext),
+                     "Düz uç yüzeyler": ", ".join(ends) or "yok",
+                     "İçi boş ağız": ", ".join(d for d, e in ends.items() if e.get("holed")) or "yok"}
+            html(ui.kpis([(k, v, "", "", "#383c44") for k, v in facts.items()], compact=True))
+            g = stt.get("geom", {}).get("flow")
+            if g:
+                st.caption(f"Geometriden tahmin: {AS.FLOW_TR[g[0]]} — {g[1]}")
+    with c2.container(border=True, key="card_asst_msg"):
+        html(ui.card_head("2 · Anlatın", "Ne akıyor, ne kadar, ne öğrenmek istiyorsunuz?", "chat"))
+        with st.form("asst_form", clear_on_submit=True, border=False):
+            txt = st.text_area("Mesaj", height=110, label_visibility="collapsed", key="asst_txt",
+                               placeholder="örn. Bu borudan dakikada 30 litre su geçecek, basınç kaybını öğrenmek "
+                                           "istiyorum.  ·  Kutunun sol duvarı 40 °C, sağ duvarı 10 °C; içindeki hava "
+                                           "nasıl dolaşır?  ·  Etrafından 72 km/sa rüzgâr esiyor, sürükleme kuvveti?")
+            b = st.columns([1, 1])
+            sent = b[0].form_submit_button("Gönder", icon=":material/send:", type="primary", use_container_width=True)
+            reset = b[1].form_submit_button("Yeni konuşma", icon=":material/restart_alt:", use_container_width=True)
+        if sent and txt.strip():
+            st.session_state["asst"] = AS.add_message(stt, txt)
+            st.session_state.pop("asst_extra", None)
+            st.rerun()
+        if reset:
+            keep_src = stt.get("src"), stt.get("probe")
+            st.session_state["asst"] = AS.set_probe(AS.new_state(), *keep_src) if keep_src[0] else AS.new_state()
+            st.session_state.pop("asst_extra", None)
+            st.rerun()
+    if not stt["messages"] and not stt.get("src"):
+        html(ui.note("BİLGİ: CFD bilgisi gerekmez. Parçanızı seçin ve ne öğrenmek istediğinizi kendi cümlelerinizle "
+                     "yazın; eksik kalan her şeyi tek tek sade bir dille soracağım.", "info"))
+        return
+    if stt["messages"]:
+        with st.container(border=True, key="card_asst_chat"):
+            for m in stt["messages"][-6:]:
+                with st.chat_message("user"):
+                    st.write(m)
+            with st.chat_message("assistant", avatar=":material/smart_toy:"):
+                rows = AS.understood(stt)
+                if rows:
+                    st.markdown("**Anladıklarım:**")
+                    st.dataframe([{"Bilgi": a, "Değer": b, "Kaynak": c} for a, b, c in rows], hide_index=True,
+                                 use_container_width=True)
+                else:
+                    st.markdown("Henüz somut bir bilgi yakalayamadım; sorularla ilerleyelim.")
+                for n in stt["notes"]:
+                    html(ui.note(n, "warn" if n.startswith("KAPSAM") else "info"))
+    qs = AS.questions(stt)
+    if not stt.get("src"):
+        html(ui.note("BİLGİ: Devam etmek için soldan geometri dosyasını seçin veya yükleyin.", "info"))
+        return
+    if qs:
+        _question_widget(qs[0], len(stt["asked"]))
+        return
+    if not stt["messages"]:
+        html(ui.note("BİLGİ: Şimdi ne öğrenmek istediğinizi yazın (sağdaki kutu).", "info"))
+        return
+    msg = st.session_state.pop("asst_msg", None)
+    if msg:
+        html(ui.note(f"OK: {msg}", "ok"))
+    _proposal_card(AS.decide(stt))
+    _launch_card(stt)
+    _asst_outcome()
 
 
 # =============================================================================
@@ -1048,20 +1446,22 @@ def tab_history() -> None:
 def main() -> None:
     sidebar()
     topbar()
-    tabs = st.tabs([":material/play_circle: Analiz", ":material/view_in_ar: 3B Sonuç",
+    tabs = st.tabs([":material/smart_toy: Asistan", ":material/play_circle: Analiz", ":material/view_in_ar: 3B Sonuç",
                     ":material/model_training: Optimizasyon & Tarama", ":material/compare_arrows: Kıyaslama",
                     ":material/history: Arşiv", ":material/verified: Doğrulama"])
-    with tabs[0]:
-        tab_run()
     with tabs[1]:
-        tab_3d()
+        tab_run()          # önce form: asistan güncel form değerlerini ve run_base'i görür
+    with tabs[0]:
+        tab_assistant()
     with tabs[2]:
-        tab_opt()
+        tab_3d()
     with tabs[3]:
-        tab_compare()
+        tab_opt()
     with tabs[4]:
-        tab_history()
+        tab_compare()
     with tabs[5]:
+        tab_history()
+    with tabs[6]:
         tab_validate()
     st.write("")
     live_panel()

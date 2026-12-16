@@ -19,6 +19,7 @@ cfd.bat run geometries\test_manifold_2outlet.step --vel 2 --inlet-dir -x --outle
 
 | Alan | Ne yapar |
 |------|----------|
+| **Asistan (CFD bilgisi gerekmez)** | Arayüzün ilk sekmesi: derdinizi Türkçe yazın ("borudan dakikada 30 litre su geçiyor, basınç kaybı?"). Geometriyi inceler (iç/dış/kapalı, ağızlar, birim), eksik bilgiyi tek tek sade dille sorar ("Bilmiyorum" -> makul varsayım, *varsayıldı* etiketiyle), Re/Mach/Ra'ya göre modeli gerekçesiyle seçer, elle yaptığınız ayarları onayınız olmadan değiştirmez (karşılaştırmalı onay + geri al), sonucu düz Türkçe yorumlar. Tamamen çevrimdışı (`cfd_tool ask`). |
 | **Birim sigortası** | Ölçek sonrası parça 1 mm'den küçük veya 50 m'den büyükse yanlış Reynolds sayısıyla koşmaz; doğru `--scale` önerir. |
 | **Sızdırmaz STL** | STEP katısı tek seferde, ortak kenar düğümleri korunarak üçgenlenir; giriş/çıkış/duvar bölgeleri aynı kapalı yüzeyden ayrılır (T-junction sızıntısı olmaz). |
 | **Cidarlı parça desteği** | İçi boş gerçek parça (metal gövde) yüklenebilir: düz ağızlar otomatik tapalanır, iç boşluk akışkan hacmi olur (`--extract-fluid`). |
@@ -123,6 +124,9 @@ motor ilk açıldığında otomatik üretilir. Elle yeniden kurmak için:
 
 ## Örnek CLI komutları
 
+```bash
+cfd.bat ask "borudan dakikada 30 litre su geçiyor, basınç kaybı ne kadar?" -g geometries/test_pipe_internal.step
+```
 ```bash
 cfd.bat run geometries/test_pipe_internal.step --vel 2 --dry-run
 ```
