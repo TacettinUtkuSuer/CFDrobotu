@@ -8,6 +8,7 @@ Vakalar (geometriler geometries/_validation/ altına build123d ile, izole alt s�
   bc_pressure     --dp (toplam basınç): giriş P0 doğruluğu ve Shah ile beklenen debi
   heat_balance    ideal gaz, duvar ısı akısı: q*A, enerji dengesi, ideal gaz yoğunluğu
   cone_mach2      Ma=2, 15° koni, Euler (rhoCentralFoam): yüzey basıncı <-> Taylor-Maccoll
+  nozzle_ma2      yakınsak-ıraksak lüle Ae/At=2 (iç süpersonik): debi, p_e/p0 <-> izentropik
   cylinder_re100  yarı-2B silindir, Re=100, zamana bağlı: St ve Cd     <-> Williamson / Henderson
   rotating_sphere Stokes akışında dönen küre (MRF): tork               <-> analitik 8 pi mu R^3 Omega
 
@@ -108,12 +109,42 @@ def taylor_maccoll(mach: float, cone_deg: float, gamma: float = 1.4) -> dict:
 # geometri üretimi (build123d, izole alt süreç)
 # =============================================================================
 GEOMS = {"pipe_lam": "pipe_D10_L200.step", "pipe_turb": "pipe_D20_L800.step", "sphere": "sphere_D50.step",
-         "cone": "cone15_L50.step", "cyl2d": "cylinder_D10_L40.step"}
+         "cone": "cone15_L50.step", "cyl2d": "cylinder_D10_L40.step", "nozzle": "nozzle_AR2_L60.step"}
 CONE_L, CONE_DEG = 50.0, 15.0
+# yakınsak-ıraksak lüle [mm]: giriş R 10, boğaz R 5, çıkış R 5*sqrt(2) (Ae/At = 2); kosinüs geçişler, paralel çıkış
+NOZ = {"r_in": 10.0, "r_t": 5.0, "r_e": 5.0 * math.sqrt(2.0), "x_c": 10.0, "x_t": 30.0, "x_e": 60.0}
+
+
+def nozzle_radius(x: float) -> float:
+    n = NOZ
+    if x <= n["x_c"]:
+        return n["r_in"]
+    if x <= n["x_t"]:
+        a = (x - n["x_c"]) / (n["x_t"] - n["x_c"])
+        return n["r_t"] + (n["r_in"] - n["r_t"]) * (1 + math.cos(math.pi * a)) / 2
+    a = (x - n["x_t"]) / (n["x_e"] - n["x_t"])
+    return n["r_t"] + (n["r_e"] - n["r_t"]) * (1 - math.cos(math.pi * a)) / 2
+
+
+def isentropic_exit(area_ratio: float, gamma: float = 1.4) -> dict:
+    """Süpersonik dal: A/A* -> Mach, p/p0, T/T0 (kök bulma)."""
+    from scipy.optimize import brentq
+    g = gamma
+
+    def ar(m):
+        return (1 / m) * ((2 / (g + 1)) * (1 + (g - 1) / 2 * m * m)) ** ((g + 1) / (2 * (g - 1)))
+    m = brentq(lambda x: ar(x) - area_ratio, 1.0001, 10)
+    f = 1 + (g - 1) / 2 * m * m
+    return {"mach": m, "p_p0": f ** (-g / (g - 1)), "t_t0": 1 / f}
+
+
+def choked_mass_flow(a_throat: float, p0: float, t0: float, r_gas: float, gamma: float = 1.4) -> float:
+    g = gamma
+    return a_throat * p0 / math.sqrt(r_gas * t0) * math.sqrt(g) * (2 / (g + 1)) ** ((g + 1) / (2 * (g - 1)))
 
 
 def _build_worker(out: str) -> dict:
-    from build123d import Cone, Cylinder, Pos, Rot, Sphere, export_step
+    from build123d import Axis, Cone, Cylinder, Polyline, Pos, Rot, Sphere, export_step, make_face, revolve
     o = Path(out)
     o.mkdir(parents=True, exist_ok=True)
 
@@ -123,6 +154,9 @@ def _build_worker(out: str) -> dict:
     shapes = {"pipe_lam": cyl_x(5, 200), "pipe_turb": cyl_x(10, 800), "sphere": Sphere(25),
               "cone": Rot(0, -90, 0) * Cone(CONE_L * math.tan(math.radians(CONE_DEG)), 0, CONE_L),
               "cyl2d": Cylinder(5, 40)}
+    xs = [NOZ["x_e"] * i / 80 for i in range(81)]
+    prof = [(x, nozzle_radius(x), 0) for x in xs] + [(NOZ["x_e"], 0, 0), (0, 0, 0)]
+    shapes["nozzle"] = revolve(make_face(Polyline(*prof, close=True)), Axis.X, 360)
     written = []
     for k, shp in shapes.items():
         p = o / GEOMS[k]
@@ -254,6 +288,59 @@ def _eval_heat(s, _d):
     return rows
 
 
+ROUGH_KS = 0.2        # mm, D = 20 mm -> e/D = 0.01
+POR_SPEC = "box=90,-6,-6,110,6,6;dp=50@0.75,120@1.5;len=20"   # tapa: tüm kesit, 20 mm
+FAN_SPEC = "0:4,6:0"  # L/dk : Pa (doğrusal fan)
+RAMP_T = 0.1
+
+
+def _hist_at(hist, t):
+    pts = sorted(hist or [])
+    for (t0, v0), (t1, v1) in zip(pts, pts[1:]):
+        if t0 <= t <= t1:
+            return v0 + (v1 - v0) * (t - t0) / (t1 - t0) if t1 > t0 else v0
+    return None
+
+
+def _eval_rough(s, _d):
+    re = 15 * 0.02 / AIR_NU
+    f = colebrook_f(re, ROUGH_KS / 20.0)
+    ref = f * 40 * 0.5 * AIR_RHO * 15 ** 2
+    return [_row("pipe_rough", f"dP statik (ks={ROUGH_KS} mm, e/D=0.01)", _m(s, "delta_p_static_pa"), ref, 15, "Pa",
+                 f"Colebrook pürüzlü f={f:.4f} (pürüzsüz 0.0259); nutkRoughWallFunction")]
+
+
+def _eval_porous(s, _d):
+    ref = 50.0 + shah_dp(U_LAM, 0.01, 0.2)
+    return [_row("porous_plug", "dP statik (tapa + boru)", _m(s, "delta_p_static_pa"), ref, 5, "Pa",
+                 "Darcy-Forchheimer: 50 Pa @ 0.75 m/s (eğriden uydurma) + Shah boru kaybı")]
+
+
+def _fan_ref():
+    from scipy.optimize import brentq
+    a = math.pi * 0.005 ** 2
+
+    def resid(u):
+        q = u * a * 60000
+        return 4.0 * (1 - q / 6.0) - (shah_dp(u, 0.01, 0.2) + 0.5 * AIR_RHO * u * u)
+    u = brentq(resid, 1e-4, 6.0 / 60000 / a)
+    return u * a * 60000
+
+
+def _eval_fan(s, _d):
+    q = _fan_ref()
+    return [_row("fan_curve", "çalışma noktası debisi", _m(s, "flow_lpm"), q, 5, "L/dk",
+                 f"fan 4 Pa @ 0 -> 0 Pa @ 6 L/dk; sistem: Shah + rho U^2/2 ({4 * (1 - q / 6):.3f} Pa)")]
+
+
+def _eval_ramp(s, _d):
+    h = _m(s, "q_in_history")
+    q_mid = _hist_at(h, RAMP_T / 2)
+    return [_row("inlet_ramp", f"t = {RAMP_T / 2:g} s debisi (rampa ortası)", q_mid, 1.25, 2, "L/dk",
+                 "uniform rampa 0 -> 2.5 L/dk, 0.1 s (Function1 tablo)"),
+            _row("inlet_ramp", "ortalama debi (rampa sonrası)", _m(s, "flow_lpm"), 2.5, 1, "L/dk", "")]
+
+
 def _eval_cone(s, d):
     tm = taylor_maccoll(2.0, CONE_DEG)
     ratio = None
@@ -268,6 +355,28 @@ def _eval_cone(s, d):
         except Exception as e:  # noqa: BLE001
             note += f" | ölçüm hatası: {e}"
     return [_row("cone_mach2", "koni yüzey basıncı p_c/p_inf", ratio, tm["pc_pinf"], 5, "", note)]
+
+
+NOZ_P_EXIT = 20000.0       # tasarım çıkış basıncı [Pa, mutlak] (yeniden genişleme yok, iç şok yok)
+
+
+def _noz_ref():
+    from core.physics import GASES, R_UNIVERSAL
+    ex = isentropic_exit(NOZ["r_e"] ** 2 / NOZ["r_t"] ** 2)
+    p0 = NOZ_P_EXIT / ex["p_p0"]
+    mdot = choked_mass_flow(math.pi * (NOZ["r_t"] * 1e-3) ** 2, p0, 293.15, R_UNIVERSAL / GASES["air"]["M"])
+    return ex, p0, mdot
+
+
+def _eval_nozzle(s, _d):
+    ex, p0, mdot = _noz_ref()
+    outs = _m(s, "outlets") or [{}]
+    pe = outs[0].get("p_static_pa")
+    ratio = (pe + NOZ_P_EXIT) / p0 if pe is not None else None
+    return [_row("nozzle_ma2", "boğulmuş kütle debisi", _m(s, "mass_flow_kgs"), mdot, 3, "kg/s",
+                 "izentropik: A* p0 / sqrt(R T0) x f(gamma); boğaz yarıçapı 5 mm"),
+            _row("nozzle_ma2", "çıkış basınç oranı p_e/p0", ratio, ex["p_p0"], 8, "",
+                 f"Ae/At = 2 -> Ma_e = {ex['mach']:.3f} (yarı-1B izentropik)")]
 
 
 def _eval_cyl(s, _d):
@@ -306,6 +415,23 @@ def cases() -> list[dict]:
         {"name": "cone_mach2", "quick": False, "eval": _eval_cone,
          "cfg": {**base, "source": geom("cone"), "vel": None, "mach": 2.0, "flow": "external", "model": "highmach",
                  "turb": "inviscid", "quality": "medium", "timeout": 1800.0}},
+        {"name": "pipe_rough", "quick": False, "eval": _eval_rough,
+         "cfg": {**base, "source": geom("pipe_turb"), "vel": 15.0, "turb": "kEpsilon", "quality": "medium",
+                 "roughness": ROUGH_KS}},
+        {"name": "porous_plug", "quick": True, "eval": _eval_porous,
+         "cfg": {**base, "source": geom("pipe_lam"), "vel": U_LAM, "turb": "laminar", "quality": "medium",
+                 "porous": POR_SPEC}},
+        {"name": "fan_curve", "quick": True, "eval": _eval_fan,
+         "cfg": {**base, "source": geom("pipe_lam"), "bc": "fan", "fan_curve": FAN_SPEC, "vel": None,
+                 "turb": "laminar", "quality": "medium"}},
+        {"name": "inlet_ramp", "quick": True, "eval": _eval_ramp,
+         "cfg": {**base, "source": geom("pipe_lam"), "bc": "flow_rate", "flow_rate": Q_BC, "flow_rate_kind": "vol",
+                 "inlet_table": f"rampa:{RAMP_T}", "transient": True, "end_time": 0.3, "turb": "laminar",
+                 "quality": "fast"}},
+        {"name": "nozzle_ma2", "quick": False, "eval": _eval_nozzle,
+         "cfg": {**base, "source": geom("nozzle"), "bc": "pressure", "dp": round(_noz_ref()[1] - NOZ_P_EXIT, 3),
+                 "p_op": NOZ_P_EXIT, "model": "highmach", "turb": "inviscid", "quality": "fast",
+                 "end_time": 1.5e-3, "max_co": 0.3, "inlet_dir": "-x", "outlet_dir": "+x", "timeout": 1800.0}},
         {"name": "cylinder_re100", "quick": False, "eval": _eval_cyl,
          "cfg": {**base, "source": geom("cyl2d"), "vel": 100 * AIR_NU / 0.01, "flow": "external", "turb": "laminar",
                  "quality": "medium", "transient": True, "end_time": 120 * 0.01 / (100 * AIR_NU / 0.01),

@@ -94,6 +94,11 @@ class RunConfig:
     rot_length: float | None = None    # model birimi
     quasi2d: bool = False
     mesh_scale: float = 1.0
+    # --- faz 9: pürüzlülük, zamanla değişen giriş, gözenekli bölge, fan eğrisi
+    roughness: float | None = None     # eşdeğer kum pürüzlülüğü ks [mm]
+    inlet_table: str = ""              # "t:f,..." | "puls:A,f" | "rampa:t"
+    porous: str = ""                   # "box=...;d=..;f=.." | "box=...;dp=Pa@m/s,..;len=mm"
+    fan_curve: str = ""                # "Q:dp,..." (L/dk : Pa)
 
     def resolved_rho(self) -> float:
         if self.rho is not None:
@@ -201,7 +206,8 @@ HASH_DEFAULTS = (("extract_fluid", "auto"), ("simplify", "auto"), ("simplify_siz
                  ("wall_t", None), ("wall_q", None), ("gas_mw", None), ("gas_cp", None), ("gas_mu", None),
                  ("gas_pr", None), ("transient", False), ("end_time", None), ("max_co", None), ("rot_rpm", None),
                  ("rot_axis", None), ("rot_origin", None), ("rot_radius", None), ("rot_length", None),
-                 ("quasi2d", False), ("mesh_scale", 1.0))
+                 ("quasi2d", False), ("mesh_scale", 1.0), ("roughness", None), ("inlet_table", ""), ("porous", ""),
+                 ("fan_curve", ""))
 
 
 def run_hash(cfg: RunConfig) -> str:
@@ -603,7 +609,9 @@ def physics_values(meta: dict, cfg: RunConfig, plan: dict | None = None) -> dict
     laminar = cfg.turb in ("laminar", "inviscid")
     vals = {"U_INLET": vec(u_vec), "U_INIT": u_init, "K_INIT": f"{k:.6g}", "OMEGA_INIT": f"{omega:.6g}",
             "EPSILON_INIT": f"{eps:.6g}", "TURB_INTENSITY": intensity, "MIX_LENGTH": f"{mix:.6g}",
-            "NUT_WALL": "calculated" if laminar else "nutkWallFunction", "NU": f"{nu:.6g}", "RHO": f"{rho:.6g}",
+            "NUT_WALL": "calculated" if laminar else (
+                f"nutkRoughWallFunction;\n        Ks              uniform {cfg.roughness * 1e-3:.6g};\n"
+                f"        Cs              uniform 0.5" if cfg.roughness else "nutkWallFunction"), "NU": f"{nu:.6g}", "RHO": f"{rho:.6g}",
             "SIMULATION_TYPE": "laminar" if laminar else "RAS",
             "RAS_MODEL": "kOmegaSST" if laminar else cfg.turb,
             "reynolds": U * char / nu if nu > 0 else float("inf"), "u_vec": u_vec, "u_ref": U,
@@ -710,11 +718,30 @@ def setup_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, a
     else:
         for f in ("0.orig/T", "0.orig/alphat", "constant/thermophysicalProperties"):
             (case / f).unlink(missing_ok=True)
+    # ek bölgeler: dönen (MRF) ve gözenekli (Darcy-Forchheimer) -> tek topoSetDict
+    por = PH.parse_porous(cfg.porous, cfg.scale) if cfg.porous else None
+    actions, fv = [], []
     if rot:
-        _render_tree(tpl / "extras", case, values)
-    else:
-        for f in ("constant/MRFProperties", "system/topoSetDict", "system/createPatchDict"):
-            (case / f).unlink(missing_ok=True)
+        actions.append(render(snip["toposet_rotor"], values))
+    if por:
+        flow_dir = meta.get("flow_dir") if cfg.flow == "external" else meta.get("inlet_inward")
+        g = prof["gas"]
+        rho_p = g["rho"] if prof["compressible"] else cfg.resolved_rho()
+        mu_p = rho_p * cfg.resolved_nu() if not prof["compressible"] else g["mu"]
+        d, f, plen = PH.porous_coeffs(por, rho_p, mu_p, flow_dir)
+        pv = PH.porous_values(por, d, f, flow_dir)
+        actions.append(render(snip["toposet_porous"], pv))
+        fv.append(render(snip["fvoptions_porous"], pv))
+        phys["porous"] = {"d": d, "f": f, "length_m": plen, "box": por["box"], "dir": por["dir"],
+                          "curve": por["curve"]}
+    ev = {**values, "TOPOSET_ACTIONS": "\n".join(actions), "FV_OPTIONS": "\n".join(fv)}
+    files = (["constant/MRFProperties", "system/createPatchDict"] if rot else []) + \
+        (["system/topoSetDict"] if actions else []) + (["system/fvOptions"] if fv else [])
+    for rel in files:
+        (case / rel).write_text(render((tpl / "extras" / rel).read_text(), ev), encoding="utf-8", newline="\n")
+    for rel in ("constant/MRFProperties", "system/createPatchDict", "system/topoSetDict", "system/fvOptions"):
+        if rel not in files:
+            (case / rel).unlink(missing_ok=True)
     (case / "case.foam").touch()
     phys["time"] = tv
     phys["rotor"] = rot
@@ -940,6 +967,13 @@ def mesh_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, ru
         if leak > 0:
             raise CFDError("MESH", f"Ağ sızıntısı: dış kutu yüzeyleri ağda kaldı ({leak} yüz).", code="MESH_LEAK",
                            hint="Geometri kapalı değil veya locationInMesh hacim dışında; CAD'i kontrol edin.")
+    if cfg.porous and not cfg.rot_rpm:
+        echo("  [MESH] gözenekli bölge: topoSet boxToCell -> 'porous' hücre bölgesi")
+        runner.run(["topoSet"], "topoSet", "MESH", remaining())
+        info["porous_cells"] = _cellzone_size(case, "porous")
+        if info["porous_cells"] == 0:
+            raise CFDError("MESH", "Gözenekli bölge kutusu hiç hücre içermiyor.", code="POROUS_EMPTY",
+                           hint="--porous box=x0,y0,z0,x1,y1,z1 değerlerini (model birimi, mm) akışkan içinde verin.")
     if cfg.rot_rpm:
         rot = PH.rotor_values(meta, cfg, plan)
         echo(f"  [MESH] dönen bölge (MRF): uyumlu silindir bölge r={rot['radius'] * 1e3:.4g} mm, "
@@ -953,6 +987,8 @@ def mesh_case(case: Path, meta: dict, cfg: RunConfig, plan: dict, cores: int, ru
         if zone_cells == 0:
             raise CFDError("MESH", "Dönen bölge (MRF) silindiri hiç hücre içermiyor.", code="ROTOR_EMPTY",
                            hint="--rot-origin / --rot-radius / --rot-length değerlerini (model birimi) kontrol edin.")
+        if cfg.porous:
+            info["porous_cells"] = _cellzone_size(case, "porous")
         if info["rotor_faces"] == 0:
             warnings.append("ROTOR_NO_WALL: dönen bölgede duvar yüzü yok; tork hesaplanamaz (yalnızca akışkan döner).")
     info["patch_faces"] = bnd

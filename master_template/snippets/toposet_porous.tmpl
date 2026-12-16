@@ -1,0 +1,14 @@
+    {
+        name    porous;
+        type    cellSet;
+        action  new;
+        source  boxToCell;
+        box     {{POR_MIN}} {{POR_MAX}};
+    }
+    {
+        name    porous;
+        type    cellZoneSet;
+        action  new;
+        source  setToCellZone;
+        set     porous;
+    }

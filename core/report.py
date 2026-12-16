@@ -180,6 +180,8 @@ def collect_metrics(res, cfg) -> dict:
             pst[p] = _window(ps, mode, t_end) * pfac - poff
         if tt:
             temp[p] = _window(tt, mode, t_end)
+            if p.startswith("outlet") and mode != "steady":
+                m["history"].setdefault("t_out_series", []).append(tt)
 
     inlets = [p for p in ports if p.startswith("inlet") and p in q]
     outlets = [p for p in ports if p.startswith("outlet") and p in q]
@@ -200,6 +202,14 @@ def collect_metrics(res, cfg) -> dict:
         qv_in = -sum(to_vol(q[p], p) for p in inlets)
         m["q_in_m3s"], m["q_out_m3s"] = qv_in, sum(to_vol(q[p], p) for p in outlets)
         m["flow_lpm"] = qv_in * 60000.0
+        if mode != "steady":
+            ts = sorted(set.intersection(*[set(qhist[p]) for p in inlets])) if all(p in qhist for p in inlets) else []
+            fac = 1.0 if comp else 60000.0   # sıkıştırılabilir: kg/s, sıkıştırılamaz: L/dk
+            m["history"]["q_in"] = [(t, -sum(qhist[p][t] for p in inlets) * fac) for t in ts]
+            m["q_in_unit"] = "kg/s" if comp else "L/dk"
+            hq = m["history"]["q_in"]
+            step = max(1, len(hq) // 200)
+            m["q_in_history"] = [(round(t, 9), v) for t, v in hq[::step]]   # summary.json'a girer (seyreltilmiş)
         m["mass_flow_kgs"] = q_in if comp else q_in * rho
 
         def mw(vals: dict, plist: list[str], sign: float) -> float | None:
@@ -327,6 +337,18 @@ def health_checks(m: dict, cfg) -> list[str]:
         if tail and mean and (max(tail) - min(tail)) / abs(mean) > 0.02:
             w.append(f"STEADY_STATE: son %20 sürede {key} %{(max(tail) - min(tail)) / abs(mean) * 100:.1f} "
                      "oynuyor; --end-time artırın (şok yapısı oturmamış olabilir).")
+    if trans and m.get("dt_k") is not None:
+        # sıcaklık sinyali ortalama penceresinde (son yarı) hâlâ kayıyor mu? (başlangıç ısıl dalgası çıkıştan geçiyor)
+        for ser in m["history"].get("t_out_series") or []:
+            t_last = ser[-1][0] if ser else 0
+            frac = 0.9 if model == "highmach" else 0.5   # _window ile aynı ortalama penceresi
+            win = [v for t, v in ser if t >= frac * (m.get("t_end") or t_last)]
+            if len(win) >= 10:
+                span = max(win) - min(win)
+                if span > max(0.5, 0.2 * abs(m["dt_k"])):
+                    w.append(f"STEADY_STATE: çıkış sıcaklığı ortalama penceresinde {span:.2f} K oynuyor (başlangıç "
+                             "ısıl dalgası henüz çıkmamış olabilir); --end-time artırın (iç akışta >= 4 geçiş).")
+                    break
     if trans and not m.get("converged"):
         w.append("END_TIME: benzetim istenen bitiş zamanına ulaşmadı (zaman aşımı); sonuçlar kısmi.")
     # 2) Kütle korunumu
@@ -762,6 +784,16 @@ def _phys_settings(cfg, res) -> dict:
         out["quasi2d"] = True
     if getattr(cfg, "mesh_scale", 1.0) != 1.0:
         out["mesh_scale"] = cfg.mesh_scale
+    if getattr(cfg, "roughness", None):
+        out["roughness_mm"] = cfg.roughness
+    if getattr(cfg, "inlet_table", ""):
+        out["inlet_table"] = PH.parse_inlet_table(cfg.inlet_table)["label"]
+    por = res.phys.get("porous")
+    if por:
+        out.update({"porous_d_1m2": float(f"{por['d']:.4g}"), "porous_f_1m": float(f"{por['f']:.4g}"),
+                    "porous_len_m": float(f"{por['length_m']:.4g}"), "porous_cells": res.mesh.get("porous_cells")})
+    if getattr(cfg, "fan_curve", ""):
+        out["fan_curve"] = cfg.fan_curve
     return out
 
 
